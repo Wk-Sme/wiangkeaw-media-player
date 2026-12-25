@@ -1,4 +1,5 @@
- import 'dart:io';
+import 'dart:async';
+import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -37,30 +38,67 @@ class PlayerPage extends StatefulWidget {
 class _PlayerPageState extends State<PlayerPage> {
   late final Player _player;
   late final VideoController _videoController;
+  StreamSubscription<bool>? _completedSubscription;
 
+  final List<String> _playlist = [];
+  int _currentIndex = -1;
   String _title = 'ยังไม่ได้เลือกไฟล์';
   String? _currentPath;
   bool _isVideo = false;
   bool _busy = false;
   bool _fullscreen = false;
+  bool _handlingCompletion = false;
 
   @override
   void initState() {
     super.initState();
     _player = Player();
     _videoController = VideoController(_player);
+    _completedSubscription = _player.stream.completed.listen((completed) {
+      if (completed && !_handlingCompletion) {
+        _handlingCompletion = true;
+        _playNext(automatic: true).whenComplete(() {
+          _handlingCompletion = false;
+        });
+      }
+    });
   }
 
-  Future<void> _chooseFile() async {
+  Future<void> _chooseFiles() async {
     final result = await FilePicker.platform.pickFiles(
+      allowMultiple: true,
       type: FileType.custom,
       allowedExtensions: [
         'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg',
         'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi',
       ],
     );
-    if (result == null || result.files.single.path == null) return;
-    await _openFile(result.files.single.path!);
+    if (result == null) return;
+
+    final paths = result.files
+        .map((file) => file.path)
+        .whereType<String>()
+        .where((path) => path.isNotEmpty)
+        .toList();
+
+    if (paths.isEmpty) return;
+
+    final firstNewIndex = _playlist.length;
+    setState(() {
+      _playlist.addAll(paths);
+    });
+
+    if (_currentPath == null) {
+      await _playIndex(firstNewIndex);
+    } else {
+      _message('เพิ่ม ${paths.length} ไฟล์ลงใน Playlist แล้ว');
+    }
+  }
+
+  Future<void> _playIndex(int index) async {
+    if (index < 0 || index >= _playlist.length) return;
+    _currentIndex = index;
+    await _openFile(_playlist[index]);
   }
 
   Future<void> _openFile(String path) async {
@@ -77,18 +115,83 @@ class _PlayerPageState extends State<PlayerPage> {
         _fullscreen = false;
       });
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('เปิดไฟล์ไม่สำเร็จ: $e')),
-        );
-      }
+      _message('เปิดไฟล์ไม่สำเร็จ: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
+  Future<void> _playNext({bool automatic = false}) async {
+    if (_playlist.isEmpty) return;
+    final next = _currentIndex + 1;
+    if (next < _playlist.length) {
+      await _playIndex(next);
+    } else if (!automatic) {
+      _message('ถึงไฟล์สุดท้ายของ Playlist แล้ว');
+    }
+  }
+
+  Future<void> _playPrevious() async {
+    if (_playlist.isEmpty) return;
+    if (_currentIndex > 0) {
+      await _playIndex(_currentIndex - 1);
+    } else {
+      await _player.seek(Duration.zero);
+      await _player.play();
+    }
+  }
+
+  Future<void> _removeFromPlaylist(int index) async {
+    final wasCurrent = index == _currentIndex;
+    setState(() {
+      _playlist.removeAt(index);
+      if (index < _currentIndex) {
+        _currentIndex--;
+      } else if (wasCurrent) {
+        _currentIndex = -1;
+      }
+    });
+
+    if (wasCurrent) {
+      if (_playlist.isNotEmpty) {
+        final nextIndex = index.clamp(0, _playlist.length - 1).toInt();
+        await _playIndex(nextIndex);
+      } else {
+        await _player.stop();
+        if (mounted) {
+          setState(() {
+            _currentPath = null;
+            _title = 'ยังไม่ได้เลือกไฟล์';
+            _isVideo = false;
+            _fullscreen = false;
+          });
+        }
+      }
+    }
+  }
+
+  void _clearPlaylist() async {
+    setState(() {
+      _playlist.clear();
+      _currentIndex = -1;
+      _currentPath = null;
+      _title = 'ยังไม่ได้เลือกไฟล์';
+      _isVideo = false;
+      _fullscreen = false;
+    });
+    await _player.stop();
+  }
+
+  void _message(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
   @override
   void dispose() {
+    _completedSubscription?.cancel();
     _player.dispose();
     super.dispose();
   }
@@ -101,10 +204,10 @@ class _PlayerPageState extends State<PlayerPage> {
             : AppBar(
                 title: const Text('WiangKaew Media Player'),
                 actions: [
-                  IconButton(
-                    tooltip: 'เลือกไฟล์ MP3 / MP4',
-                    onPressed: _busy ? null : _chooseFile,
-                    icon: const Icon(Icons.folder_open),
+                  TextButton.icon(
+                    onPressed: _busy ? null : _chooseFiles,
+                    icon: const Icon(Icons.playlist_add),
+                    label: const Text('เพิ่มหลายไฟล์'),
                   ),
                   const SizedBox(width: 12),
                 ],
@@ -132,10 +235,11 @@ class _PlayerPageState extends State<PlayerPage> {
                 ],
               )
             : Padding(
-                padding: const EdgeInsets.all(24),
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
                 child: Column(
                   children: [
                     Expanded(
+                      flex: 5,
                       child: Container(
                         width: double.infinity,
                         decoration: BoxDecoration(
@@ -157,10 +261,10 @@ class _PlayerPageState extends State<PlayerPage> {
                                       _currentPath == null
                                           ? Icons.library_music
                                           : Icons.graphic_eq,
-                                      size: 88,
+                                      size: 78,
                                       color: const Color(0xFF16B8A6),
                                     ),
-                                    const SizedBox(height: 16),
+                                    const SizedBox(height: 14),
                                     Text(
                                       _currentPath == null
                                           ? 'เลือกไฟล์ MP3 หรือ MP4 เพื่อเริ่มเล่น'
@@ -172,7 +276,7 @@ class _PlayerPageState extends State<PlayerPage> {
                               ),
                       ),
                     ),
-                    const SizedBox(height: 18),
+                    const SizedBox(height: 12),
                     Row(
                       children: [
                         const Icon(Icons.music_video, color: Color(0xFF16B8A6)),
@@ -193,7 +297,6 @@ class _PlayerPageState extends State<PlayerPage> {
                           ),
                       ],
                     ),
-                    const SizedBox(height: 12),
                     StreamBuilder<Duration>(
                       stream: _player.stream.position,
                       builder: (context, ps) {
@@ -216,18 +319,15 @@ class _PlayerPageState extends State<PlayerPage> {
                                   onChanged: dur == Duration.zero
                                       ? null
                                       : (v) => _player.seek(
-                                            Duration(
-                                              milliseconds: v.round(),
-                                            ),
+                                            Duration(milliseconds: v.round()),
                                           ),
                                 ),
                                 Row(
                                   mainAxisAlignment:
                                       MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    Text(_format(pos)),
-                                    Text(_format(dur)),
-                                  ],
+                                  children: [_format(pos), _format(dur)]
+                                      .map((s) => Text(s))
+                                      .toList(),
                                 ),
                               ],
                             );
@@ -235,10 +335,15 @@ class _PlayerPageState extends State<PlayerPage> {
                         );
                       },
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 2),
                     Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
+                        IconButton(
+                          tooltip: 'ก่อนหน้า',
+                          onPressed: _currentIndex > 0 ? _playPrevious : null,
+                          icon: const Icon(Icons.skip_previous),
+                        ),
                         IconButton.filledTonal(
                           tooltip: 'เล่น / หยุดชั่วคราว',
                           iconSize: 34,
@@ -252,24 +357,21 @@ class _PlayerPageState extends State<PlayerPage> {
                             ),
                           ),
                         ),
-                        const SizedBox(width: 18),
+                        IconButton(
+                          tooltip: 'ถัดไป',
+                          onPressed:
+                              _currentIndex >= 0 && _currentIndex < _playlist.length - 1
+                                  ? _playNext
+                                  : null,
+                          icon: const Icon(Icons.skip_next),
+                        ),
                         IconButton(
                           tooltip: 'หยุด',
-                          iconSize: 30,
                           onPressed: _currentPath == null ? null : _player.stop,
                           icon: const Icon(Icons.stop),
                         ),
-                        const SizedBox(width: 18),
-                        IconButton(
-                          tooltip: 'เลือกไฟล์อื่น',
-                          iconSize: 30,
-                          onPressed: _chooseFile,
-                          icon: const Icon(Icons.folder_open),
-                        ),
-                        const SizedBox(width: 18),
                         IconButton(
                           tooltip: 'เต็มหน้าจอวิดีโอ',
-                          iconSize: 30,
                           onPressed: !_isVideo || _currentPath == null
                               ? null
                               : () => setState(() => _fullscreen = true),
@@ -278,6 +380,108 @@ class _PlayerPageState extends State<PlayerPage> {
                       ],
                     ),
                     const SizedBox(height: 8),
+                    Expanded(
+                      flex: 3,
+                      child: Container(
+                        width: double.infinity,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF18212C),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: Colors.white10),
+                        ),
+                        child: Column(
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(14, 8, 8, 6),
+                              child: Row(
+                                children: [
+                                  const Icon(Icons.queue_music,
+                                      color: Color(0xFF16B8A6)),
+                                  const SizedBox(width: 8),
+                                  const Expanded(
+                                    child: Text(
+                                      'PLAYLIST',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        letterSpacing: 1.2,
+                                      ),
+                                    ),
+                                  ),
+                                  Text('${_playlist.length} ไฟล์',
+                                      style: const TextStyle(color: Colors.white60)),
+                                  IconButton(
+                                    tooltip: 'ล้าง Playlist',
+                                    onPressed:
+                                        _playlist.isEmpty ? null : _clearPlaylist,
+                                    icon: const Icon(Icons.delete_sweep_outlined),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'เพิ่มไฟล์',
+                                    onPressed: _busy ? null : _chooseFiles,
+                                    icon: const Icon(Icons.add),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const Divider(height: 1, color: Colors.white12),
+                            Expanded(
+                              child: _playlist.isEmpty
+                                  ? const Center(
+                                      child: Text(
+                                        'ยังไม่มีไฟล์ใน Playlist — กด + เพื่อเพิ่ม MP3 / MP4 หลายไฟล์',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(color: Colors.white54),
+                                      ),
+                                    )
+                                  : ListView.builder(
+                                      itemCount: _playlist.length,
+                                      itemBuilder: (context, index) {
+                                        final path = _playlist[index];
+                                        final name = path
+                                            .split(Platform.pathSeparator)
+                                            .last;
+                                        final selected = index == _currentIndex;
+                                        return ListTile(
+                                          dense: true,
+                                          selected: selected,
+                                          selectedTileColor:
+                                              const Color(0x3316B8A6),
+                                          leading: Icon(
+                                            selected
+                                                ? Icons.volume_up
+                                                : Icons.play_arrow,
+                                            color: selected
+                                                ? const Color(0xFF16B8A6)
+                                                : Colors.white70,
+                                          ),
+                                          title: Text(
+                                            name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          subtitle: Text(
+                                            path,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                                fontSize: 10,
+                                                color: Colors.white38),
+                                          ),
+                                          onTap: () => _playIndex(index),
+                                          trailing: IconButton(
+                                            tooltip: 'นำออกจาก Playlist',
+                                            icon: const Icon(Icons.close, size: 18),
+                                            onPressed: () =>
+                                                _removeFromPlaylist(index),
+                                          ),
+                                        );
+                                      },
+                                    ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),

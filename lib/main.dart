@@ -199,15 +199,17 @@ class _PlayerPageState extends State<PlayerPage> {
         return;
       }
 
-      // MPV/FFmpeg equalizer filter: ten independent peaking bands.
+      // Apply only bands that differ from zero. This avoids running ten
+      // unnecessary filters when the EQ is flat and reduces CPU overhead.
       final filters = <String>[];
       for (var i = 0; i < _eqFrequencies.length; i++) {
         final gain = _eqGains[i].clamp(-12.0, 12.0);
+        if (gain.abs() < 0.05) continue;
         filters.add(
           'equalizer=f=${_eqFrequencies[i]}:width_type=o:width=1:g=${gain.toStringAsFixed(1)}',
         );
       }
-      await platform.setProperty('af', filters.join(','));
+      await platform.setProperty('af', filters.isEmpty ? '' : filters.join(','));
     } catch (e) {
       _message('ตั้งค่า Equalizer ไม่สำเร็จ: $e');
     }
@@ -257,9 +259,13 @@ class _PlayerPageState extends State<PlayerPage> {
                             onChanged: !_eqEnabled
                                 ? null
                                 : (value) {
+                                    // Update the slider smoothly; apply the
+                                    // audio filter once the user releases it.
                                     setDialogState(() => _eqGains[i] = value);
-                                    _applyEqualizer();
                                   },
+                            onChangeEnd: !_eqEnabled
+                                ? null
+                                : (_) => _applyEqualizer(),
                           ),
                         ),
                         SizedBox(

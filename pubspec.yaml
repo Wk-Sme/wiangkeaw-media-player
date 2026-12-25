@@ -4,6 +4,7 @@ publish_to: "none"
 version: 1.0.0+1
 environment:
   sdk: ">=3.3.0 <4.0.0"
+
 dependencies:
   flutter:
     sdk: flutter
@@ -11,6 +12,7 @@ dependencies:
   media_kit: ^1.2.6
   media_kit_video: ^2.0.1
   media_kit_libs_video: ^1.0.7
+  webview_windows: ^0.4.0
 dev_dependencies:
   flutter_test:
     sdk: flutter

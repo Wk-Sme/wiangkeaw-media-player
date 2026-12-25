@@ -49,7 +49,14 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _fullscreen = false;
   bool _handlingCompletion = false;
   bool _eqEnabled = true;
+  String _selectedPreset = 'Flat';
   final List<double> _eqGains = List<double>.filled(10, 0.0);
+  static const Map<String, List<double>> _eqPresets = {
+    'Natural Hi-Fi': [-0.5, 0.5, 0.5, 0.0, 0.3, 0.5, 0.3, 0.0, -0.5, -1.0],
+    'Studio Vocal': [-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 1.0, 0.3, -0.5, -1.0],
+    'Audiophile': [1.0, 1.0, 0.5, -0.3, 0.0, 0.5, 1.0, 1.0, 0.5, 0.0],
+    'Flat': [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  };
   static const List<int> _eqFrequencies = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
   @override
@@ -186,6 +193,19 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
 
+  void _selectEqPreset(String name, void Function(void Function()) setDialogState) {
+    final values = _eqPresets[name];
+    if (values == null) return;
+    setDialogState(() {
+      _selectedPreset = name;
+      for (var i = 0; i < _eqGains.length; i++) {
+        _eqGains[i] = values[i];
+      }
+      _eqEnabled = true;
+    });
+    _applyEqualizer();
+  }
+
   Future<void> _applyEqualizer() async {
     try {
       final platform = _player.platform;
@@ -223,7 +243,7 @@ class _PlayerPageState extends State<PlayerPage> {
           backgroundColor: const Color(0xFF18212C),
           title: const Text('EQUALIZER · 10 BAND'),
           content: SizedBox(
-            width: 440,
+            width: 480,
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -236,6 +256,29 @@ class _PlayerPageState extends State<PlayerPage> {
                       setDialogState(() => _eqEnabled = value);
                       _applyEqualizer();
                     },
+                  ),
+                  const Divider(color: Colors.white24),
+                  const Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text('SOUND PRESETS', style: TextStyle(fontWeight: FontWeight.bold, letterSpacing: 1.0)),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final name in ['Natural Hi-Fi', 'Studio Vocal', 'Audiophile', 'Flat'])
+                        ChoiceChip(
+                          label: Text(name),
+                          selected: _selectedPreset == name,
+                          onSelected: (_) => _selectEqPreset(name, setDialogState),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'ปรับโทนเสียงแบบนุ่มนวล • ค่าเริ่มต้นเน้นความเป็นธรรมชาติ',
+                    style: TextStyle(fontSize: 11, color: Colors.white60),
                   ),
                   const Divider(color: Colors.white24),
                   for (var i = 0; i < _eqFrequencies.length; i++)
@@ -261,7 +304,10 @@ class _PlayerPageState extends State<PlayerPage> {
                                 : (value) {
                                     // Update the slider smoothly; apply the
                                     // audio filter once the user releases it.
-                                    setDialogState(() => _eqGains[i] = value);
+                                    setDialogState(() {
+                                      _eqGains[i] = value;
+                                      _selectedPreset = 'Custom';
+                                    });
                                   },
                             onChangeEnd: !_eqEnabled
                                 ? null
@@ -289,6 +335,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   for (var i = 0; i < _eqGains.length; i++) {
                     _eqGains[i] = 0;
                   }
+                  _selectedPreset = 'Flat';
                   _eqEnabled = true;
                 });
                 _applyEqualizer();

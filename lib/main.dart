@@ -48,6 +48,9 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _busy = false;
   bool _fullscreen = false;
   bool _handlingCompletion = false;
+  bool _eqEnabled = true;
+  final List<double> _eqGains = List<double>.filled(10, 0.0);
+  static const List<int> _eqFrequencies = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
   @override
   void initState() {
@@ -182,6 +185,120 @@ class _PlayerPageState extends State<PlayerPage> {
     await _player.stop();
   }
 
+
+  Future<void> _applyEqualizer() async {
+    try {
+      final platform = _player.platform;
+      if (platform is! NativePlayer) {
+        _message('ไม่สามารถเปิด Equalizer บนระบบเล่นเสียงนี้ได้');
+        return;
+      }
+
+      if (!_eqEnabled) {
+        await platform.setProperty('af', '');
+        return;
+      }
+
+      // MPV/FFmpeg equalizer filter: ten independent peaking bands.
+      final filters = <String>[];
+      for (var i = 0; i < _eqFrequencies.length; i++) {
+        final gain = _eqGains[i].clamp(-12.0, 12.0);
+        filters.add(
+          'equalizer=f=${_eqFrequencies[i]}:width_type=o:width=1:g=${gain.toStringAsFixed(1)}',
+        );
+      }
+      await platform.setProperty('af', filters.join(','));
+    } catch (e) {
+      _message('ตั้งค่า Equalizer ไม่สำเร็จ: $e');
+    }
+  }
+
+  Future<void> _showEqualizer() async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF18212C),
+          title: const Text('EQUALIZER · 10 BAND'),
+          content: SizedBox(
+            width: 440,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('เปิด Equalizer'),
+                    value: _eqEnabled,
+                    onChanged: (value) {
+                      setDialogState(() => _eqEnabled = value);
+                      _applyEqualizer();
+                    },
+                  ),
+                  const Divider(color: Colors.white24),
+                  for (var i = 0; i < _eqFrequencies.length; i++)
+                    Row(
+                      children: [
+                        SizedBox(
+                          width: 54,
+                          child: Text(
+                            _eqFrequencies[i] >= 1000
+                                ? '${_eqFrequencies[i] ~/ 1000}k'
+                                : '${_eqFrequencies[i]}',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                        Expanded(
+                          child: Slider(
+                            min: -12,
+                            max: 12,
+                            divisions: 48,
+                            value: _eqGains[i],
+                            onChanged: !_eqEnabled
+                                ? null
+                                : (value) {
+                                    setDialogState(() => _eqGains[i] = value);
+                                    _applyEqualizer();
+                                  },
+                          ),
+                        ),
+                        SizedBox(
+                          width: 48,
+                          child: Text(
+                            '${_eqGains[i] >= 0 ? '+' : ''}${_eqGains[i].toStringAsFixed(1)}',
+                            textAlign: TextAlign.end,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                setDialogState(() {
+                  for (var i = 0; i < _eqGains.length; i++) {
+                    _eqGains[i] = 0;
+                  }
+                  _eqEnabled = true;
+                });
+                _applyEqualizer();
+              },
+              child: const Text('RESET'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('เสร็จสิ้น'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _message(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -288,6 +405,11 @@ class _PlayerPageState extends State<PlayerPage> {
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(fontSize: 16),
                           ),
+                        ),
+                        IconButton(
+                          tooltip: 'Equalizer 10 Band',
+                          onPressed: _showEqualizer,
+                          icon: const Icon(Icons.equalizer, color: Color(0xFF16B8A6)),
                         ),
                         if (_busy)
                           const SizedBox(

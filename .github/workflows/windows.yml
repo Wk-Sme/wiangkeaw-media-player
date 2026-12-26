@@ -1,5 +1,4 @@
- 
-name: WiangKaew Media Player Windows
+ name: WiangKaew Media Player Windows Installer
 
 on:
   push:
@@ -12,11 +11,14 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source
+        uses: actions/checkout@v4
 
-      - uses: subosito/flutter-action@v2
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
@@ -24,6 +26,7 @@ jobs:
       - name: Generate Windows project files
         run: flutter create --platforms=windows .
 
+      # Preserve the MSVC coroutine compatibility workaround already used by this repository.
       - name: Fix MSVC coroutine compatibility
         shell: pwsh
         run: |
@@ -40,12 +43,61 @@ jobs:
       - name: Build Windows release
         run: flutter build windows --release
 
-      - name: Package Windows app
+      - name: Verify release executable
         shell: pwsh
-        run: Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath WiangKaew-Media-Player-Windows.zip -Force
+        run: |
+          $exe = "build/windows/x64/runner/Release/wiangkeaw_media_player.exe"
+          if (!(Test-Path $exe)) {
+            Get-ChildItem "build/windows/x64/runner/Release" -Recurse
+            throw "Windows release executable was not found: $exe"
+          }
 
-      - uses: actions/upload-artifact@v4
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Download WebView2 bootstrapper
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "build/installer/prerequisites" | Out-Null
+          Invoke-WebRequest `
+            -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" `
+            -OutFile "build/installer/prerequisites/MicrosoftEdgeWebView2Setup.exe"
+
+      - name: Build Windows Setup.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "build/installer" | Out-Null
+          $appDir = (Resolve-Path "build/windows/x64/runner/Release").Path
+          $webviewInstaller = (Resolve-Path "build/installer/prerequisites/MicrosoftEdgeWebView2Setup.exe").Path
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
+            "/DAppSource=$appDir" `
+            "/DWebView2Bootstrapper=$webviewInstaller" `
+            "windows/installer/wiangkeaw_media_player.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Package portable version
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -Path "build/windows/x64/runner/Release/*" `
+            -DestinationPath "build/installer/WiangKaew-Media-Player-Portable.zip" `
+            -Force
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
         with:
-          name: WiangKaew-Media-Player-Windows
-          path: WiangKaew-Media-Player-Windows.zip
+          name: WiangKaew-Media-Player-Windows-Setup
+          path: build/installer/WiangKaew-Media-Player-Setup.exe
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload portable version
+        uses: actions/upload-artifact@v4
+        with:
+          name: WiangKaew-Media-Player-Windows-Portable
+          path: build/installer/WiangKaew-Media-Player-Portable.zip
+          if-no-files-found: error
+          retention-days: 30

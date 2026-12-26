@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:webview_windows/webview_windows.dart';
@@ -44,6 +45,10 @@ class _PlayerPageState extends State<PlayerPage> {
   final TextEditingController _browserAddressController = TextEditingController();
   bool _webviewInitialized = false;
   bool _showBrowser = false;
+  bool _youtubeShowingPlayer = false;
+  String _youtubeSearchUrl = 'https://www.youtube.com';
+  String? _youtubeCurrentVideoId;
+  StreamSubscription<dynamic>? _webMessageSubscription;
 
   final List<String> _playlist = [];
   int _currentIndex = -1;
@@ -91,45 +96,148 @@ class _PlayerPageState extends State<PlayerPage> {
       await _webviewController.setPopupWindowPolicy(
         WebviewPopupWindowPolicy.deny,
       );
+
+      // Intercept YouTube result clicks and send only the selected video ID
+      // back to Flutter. The actual video is opened in YouTube's official
+      // embedded-player endpoint, not in the full YouTube website.
+      await _webviewController.addScriptToExecuteOnDocumentCreated(r'''
+        (() => {
+          if (window.__wkYoutubeClickHookInstalled) return;
+          window.__wkYoutubeClickHookInstalled = true;
+
+          document.addEventListener('click', (event) => {
+            const anchor = event.target && event.target.closest
+              ? event.target.closest('a')
+              : null;
+            if (!anchor || !anchor.href) return;
+
+            let url;
+            try { url = new URL(anchor.href, location.href); }
+            catch (_) { return; }
+
+            let videoId = url.searchParams.get('v');
+            if (!videoId && url.hostname.endsWith('youtu.be')) {
+              videoId = url.pathname.replace(/^\/+/, '').split('/')[0];
+            }
+
+            if (videoId && /^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+              event.preventDefault();
+              event.stopPropagation();
+              event.stopImmediatePropagation();
+              window.chrome.webview.postMessage(JSON.stringify({
+                type: 'wk_play_youtube',
+                videoId: videoId
+              }));
+            }
+          }, true);
+        })();
+      ''');
+
+      _webMessageSubscription = _webviewController.webMessage.listen(
+        _handleYouTubeWebMessage,
+      );
+
       if (!mounted) return;
       setState(() => _webviewInitialized = true);
       await _webviewController.loadUrl('https://www.youtube.com');
     } catch (e) {
       if (mounted) {
-        _message('เริ่มต้น Browser ไม่สำเร็จ: $e');
+        _message('เริ่มต้น YouTube Player ไม่สำเร็จ: $e');
       }
     }
   }
 
-  Future<void> _openBrowserUrl() async {
-    if (!_webviewInitialized) {
-      _message('Browser กำลังเริ่มต้น กรุณารอสักครู่');
-      return;
+  void _handleYouTubeWebMessage(dynamic message) {
+    try {
+      dynamic data = message;
+      if (data is String) data = jsonDecode(data);
+      if (data is Map && data['type'] == 'wk_play_youtube') {
+        final videoId = data['videoId']?.toString() ?? '';
+        if (RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(videoId)) {
+          unawaited(_playYouTubeVideo(videoId));
+        }
+      }
+    } catch (_) {
+      // Ignore unrelated WebView messages.
     }
+  }
 
-    var url = _browserAddressController.text.trim();
-    if (url.isEmpty) return;
-    if (!url.contains('://')) {
-      url = 'https://$url';
-    }
-    final uri = Uri.tryParse(url);
-    if (uri == null ||
-        (uri.scheme != 'http' && uri.scheme != 'https') ||
-        uri.host.isEmpty) {
-      _message('กรุณาใส่ URL เว็บไซต์ที่ถูกต้อง');
+  Future<void> _playYouTubeVideo(String videoId) async {
+    if (!_webviewInitialized) {
+      _message('YouTube Player กำลังเริ่มต้น กรุณารอสักครู่');
       return;
     }
 
     try {
-      await _webviewController.loadUrl(uri.toString());
+      await _player.pause();
+      setState(() {
+        _youtubeCurrentVideoId = videoId;
+        _youtubeShowingPlayer = true;
+      });
+
+      final embedUrl = Uri.https(
+        'www.youtube.com',
+        '/embed/$videoId',
+        {
+          'autoplay': '1',
+          'playsinline': '1',
+          'rel': '0',
+          'enablejsapi': '1',
+        },
+      );
+      await _webviewController.loadUrl(embedUrl.toString());
+
+      // Apply the current app volume after the embedded player has loaded.
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      await _setYouTubeWebViewVolume(_volume);
     } catch (e) {
-      _message('เปิดเว็บไซต์ไม่สำเร็จ: $e');
+      _message('เปิดวิดีโอ YouTube ไม่สำเร็จ: $e');
+    }
+  }
+
+  Future<void> _setYouTubeWebViewVolume(double value) async {
+    if (!_webviewInitialized || !_youtubeShowingPlayer) return;
+    try {
+      final jsVolume = (value / 100.0).toStringAsFixed(2);
+      await _webviewController.executeScript('''
+        (() => {
+          const video = document.querySelector('video');
+          if (!video) return false;
+          video.volume = $jsVolume;
+          video.muted = ($jsVolume === '0.00');
+          return true;
+        })();
+      ''');
+    } catch (_) {
+      // The YouTube player may not expose its media element on every build.
+    }
+  }
+
+  Future<void> _returnToYouTubeSearch() async {
+    if (!_webviewInitialized) return;
+    try {
+      setState(() {
+        _youtubeShowingPlayer = false;
+        _youtubeCurrentVideoId = null;
+      });
+      await _webviewController.loadUrl(_youtubeSearchUrl);
+    } catch (e) {
+      _message('กลับไปหน้าค้นหา YouTube ไม่สำเร็จ: $e');
     }
   }
 
   Future<void> _openYouTube() async {
     _browserAddressController.text = 'https://www.youtube.com';
-    await _openBrowserUrl();
+    _youtubeSearchUrl = 'https://www.youtube.com';
+    if (!_webviewInitialized) {
+      _message('YouTube กำลังเริ่มต้น กรุณารอสักครู่');
+      return;
+    }
+    setState(() {
+      _youtubeShowingPlayer = false;
+      _youtubeCurrentVideoId = null;
+    });
+    await _webviewController.loadUrl(_youtubeSearchUrl);
   }
 
   Future<void> _searchYouTube(String query) async {
@@ -138,19 +246,26 @@ class _PlayerPageState extends State<PlayerPage> {
       _message('กรุณาพิมพ์ชื่อเพลง ศิลปิน หรือวิดีโอที่ต้องการค้นหา');
       return;
     }
-    final searchUrl = Uri.https(
+    final searchUri = Uri.https(
       'www.youtube.com',
       '/results',
       {'search_query': value},
     );
-    _browserAddressController.text = searchUrl.toString();
-    if (mounted) setState(() => _showBrowser = true);
+    _youtubeSearchUrl = searchUri.toString();
+    _browserAddressController.text = _youtubeSearchUrl;
+
+    if (mounted) {
+      setState(() {
+        _youtubeShowingPlayer = false;
+        _youtubeCurrentVideoId = null;
+      });
+    }
     if (!_webviewInitialized) {
-      _message('Browser กำลังเริ่มต้น กรุณารอสักครู่');
+      _message('YouTube กำลังเริ่มต้น กรุณารอสักครู่');
       return;
     }
     try {
-      await _webviewController.loadUrl(searchUrl.toString());
+      await _webviewController.loadUrl(_youtubeSearchUrl);
     } catch (e) {
       _message('ค้นหา YouTube ไม่สำเร็จ: $e');
     }
@@ -161,13 +276,12 @@ class _PlayerPageState extends State<PlayerPage> {
       padding: const EdgeInsets.only(bottom: 10),
       child: Row(
         children: [
-          IconButton(
-            tooltip: 'ย้อนกลับใน YouTube',
-            onPressed: !_webviewInitialized
-                ? null
-                : () => _webviewController.goBack(),
-            icon: const Icon(Icons.arrow_back),
-          ),
+          if (_youtubeShowingPlayer)
+            IconButton(
+              tooltip: 'กลับไปผลการค้นหา',
+              onPressed: _returnToYouTubeSearch,
+              icon: const Icon(Icons.arrow_back),
+            ),
           Expanded(
             child: TextField(
               textInputAction: TextInputAction.search,
@@ -188,7 +302,7 @@ class _PlayerPageState extends State<PlayerPage> {
           ),
           const SizedBox(width: 8),
           IconButton(
-            tooltip: 'รีเฟรช YouTube',
+            tooltip: 'รีเฟรช',
             onPressed: !_webviewInitialized
                 ? null
                 : () => _webviewController.reload(),
@@ -307,12 +421,23 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _setPlayerVolume(double value) async {
-    setState(() => _volume = value.clamp(0.0, 100.0));
-    try {
-      await _player.setVolume(_volume);
-    } catch (e) {
-      _message('ปรับระดับเสียงไม่สำเร็จ: $e');
+    final nextVolume = value.clamp(0.0, 100.0).toDouble();
+
+    // Update the slider immediately while the user is dragging it.
+    if (mounted) {
+      setState(() => _volume = nextVolume);
     }
+
+    // Control MP3/MP4 playback through media_kit.
+    try {
+      await _player.setVolume(nextVolume);
+    } catch (e) {
+      _message('ปรับระดับเสียง MP3/MP4 ไม่สำเร็จ: $e');
+    }
+
+    // YouTube is inside WebView, so control its HTML5 video element separately.
+    // This changes playback volume only; it does not remove or bypass ads.
+    await _setYouTubeWebViewVolume(nextVolume);
   }
 
   Future<void> _chooseFiles() async {
@@ -603,6 +728,7 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   void dispose() {
     _completedSubscription?.cancel();
+    _webMessageSubscription?.cancel();
     _browserAddressController.dispose();
     unawaited(_webviewController.dispose());
     _player.dispose();
@@ -716,7 +842,11 @@ class _PlayerPageState extends State<PlayerPage> {
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
-                            _showBrowser ? 'YouTube · เล่นภายใน WiangKaew Media Player' : _title,
+                            _showBrowser
+                                ? (_youtubeCurrentVideoId == null
+                                    ? 'YouTube · เลือกวิดีโอจากผลการค้นหา'
+                                    : 'YouTube · $_youtubeCurrentVideoId')
+                                : _title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(fontSize: 16),
@@ -791,7 +921,7 @@ class _PlayerPageState extends State<PlayerPage> {
                             max: 100,
                             divisions: 100,
                             value: _volume,
-                            onChanged: _showBrowser ? null : _setPlayerVolume,
+                            onChanged: _setPlayerVolume,
                           ),
                         ),
                         SizedBox(

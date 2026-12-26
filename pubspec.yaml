@@ -1,4 +1,4 @@
-name: wiangkeaw_media_player
+ name: wiangkeaw_media_player
 description: Windows MP3 and MP4 player
 publish_to: "none"
 version: 1.0.0+1

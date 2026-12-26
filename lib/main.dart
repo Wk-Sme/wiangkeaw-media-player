@@ -54,6 +54,7 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _fullscreen = false;
   bool _handlingCompletion = false;
   bool _eqEnabled = true;
+  double _volume = 80.0;
   String _selectedPreset = 'Flat';
   final List<double> _eqGains = List<double>.filled(10, 0.0);
   static const Map<String, List<double>> _eqPresets = {
@@ -68,6 +69,7 @@ class _PlayerPageState extends State<PlayerPage> {
   void initState() {
     super.initState();
     _player = Player();
+    _player.setVolume(_volume);
     _videoController = VideoController(_player);
     _webviewController = WebviewController();
     _browserAddressController.text = 'https://www.youtube.com';
@@ -302,6 +304,15 @@ class _PlayerPageState extends State<PlayerPage> {
         ],
       ),
     );
+  }
+
+  Future<void> _setPlayerVolume(double value) async {
+    setState(() => _volume = value.clamp(0.0, 100.0));
+    try {
+      await _player.setVolume(_volume);
+    } catch (e) {
+      _message('ปรับระดับเสียงไม่สำเร็จ: $e');
+    }
   }
 
   Future<void> _chooseFiles() async {
@@ -761,6 +772,40 @@ class _PlayerPageState extends State<PlayerPage> {
                           },
                         );
                       },
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Icon(
+                          _volume <= 0
+                              ? Icons.volume_off
+                              : _volume < 50
+                                  ? Icons.volume_down
+                                  : Icons.volume_up,
+                          color: const Color(0xFF16B8A6),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Slider(
+                            min: 0,
+                            max: 100,
+                            divisions: 100,
+                            value: _volume,
+                            onChanged: _showBrowser ? null : _setPlayerVolume,
+                          ),
+                        ),
+                        SizedBox(
+                          width: 42,
+                          child: Text(
+                            '${_volume.round()}%',
+                            textAlign: TextAlign.end,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: Colors.white70,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 2),
                     Row(

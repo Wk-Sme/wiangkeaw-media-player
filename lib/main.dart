@@ -142,6 +142,7 @@ class _PlayerPageState extends State<PlayerPage> {
       {'search_query': value},
     );
     _browserAddressController.text = searchUrl.toString();
+    if (mounted) setState(() => _showBrowser = true);
     if (!_webviewInitialized) {
       _message('Browser กำลังเริ่มต้น กรุณารอสักครู่');
       return;
@@ -151,6 +152,49 @@ class _PlayerPageState extends State<PlayerPage> {
     } catch (e) {
       _message('ค้นหา YouTube ไม่สำเร็จ: $e');
     }
+  }
+
+  Widget _buildYouTubeSearchBar() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: 'ย้อนกลับใน YouTube',
+            onPressed: !_webviewInitialized
+                ? null
+                : () => _webviewController.goBack(),
+            icon: const Icon(Icons.arrow_back),
+          ),
+          Expanded(
+            child: TextField(
+              textInputAction: TextInputAction.search,
+              onSubmitted: _searchYouTube,
+              decoration: InputDecoration(
+                hintText: 'ค้นหาเพลง / ศิลปิน / วิดีโอ YouTube',
+                prefixIcon: const Icon(Icons.search),
+                isDense: true,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 12,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          IconButton(
+            tooltip: 'รีเฟรช YouTube',
+            onPressed: !_webviewInitialized
+                ? null
+                : () => _webviewController.reload(),
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildBrowser() {
@@ -568,13 +612,19 @@ class _PlayerPageState extends State<PlayerPage> {
                     label: const Text('เพิ่มหลายไฟล์'),
                   ),
                   TextButton.icon(
-                    onPressed: () {
-                      setState(() => _showBrowser = !_showBrowser);
+                    onPressed: () async {
+                      if (!_showBrowser) {
+                        await _player.pause();
+                        setState(() => _showBrowser = true);
+                        await _openYouTube();
+                      } else {
+                        setState(() => _showBrowser = false);
+                      }
                     },
                     icon: Icon(
-                      _showBrowser ? Icons.music_note : Icons.language,
+                      _showBrowser ? Icons.library_music : Icons.smart_display,
                     ),
-                    label: Text(_showBrowser ? 'PLAYER' : 'BROWSER'),
+                    label: Text(_showBrowser ? 'กลับ PLAYER' : 'YOUTUBE'),
                   ),
                   const SizedBox(width: 12),
                 ],
@@ -601,12 +651,11 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                 ],
               )
-            : _showBrowser
-                ? _buildBrowser()
-                : Padding(
+            : Padding(
                 padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
                 child: Column(
                   children: [
+                    if (_showBrowser) _buildYouTubeSearchBar(),
                     Expanded(
                       flex: 5,
                       child: Container(
@@ -617,7 +666,11 @@ class _PlayerPageState extends State<PlayerPage> {
                           border: Border.all(color: Colors.white12),
                         ),
                         clipBehavior: Clip.antiAlias,
-                        child: _isVideo && _currentPath != null
+                        child: _showBrowser
+                            ? (!_webviewInitialized
+                                ? const Center(child: CircularProgressIndicator())
+                                : Webview(_webviewController))
+                            : _isVideo && _currentPath != null
                             ? Video(
                                 controller: _videoController,
                                 fit: BoxFit.contain,
@@ -652,7 +705,7 @@ class _PlayerPageState extends State<PlayerPage> {
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
-                            _title,
+                            _showBrowser ? 'YouTube · เล่นภายใน WiangKaew Media Player' : _title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(fontSize: 16),
@@ -721,7 +774,7 @@ class _PlayerPageState extends State<PlayerPage> {
                         IconButton.filledTonal(
                           tooltip: 'เล่น / หยุดชั่วคราว',
                           iconSize: 34,
-                          onPressed: _currentPath == null
+                          onPressed: _currentPath == null || _showBrowser
                               ? null
                               : _player.playOrPause,
                           icon: StreamBuilder<bool>(
@@ -741,7 +794,7 @@ class _PlayerPageState extends State<PlayerPage> {
                         ),
                         IconButton(
                           tooltip: 'หยุด',
-                          onPressed: _currentPath == null ? null : _player.stop,
+                          onPressed: _currentPath == null || _showBrowser ? null : _player.stop,
                           icon: const Icon(Icons.stop),
                         ),
                         IconButton(

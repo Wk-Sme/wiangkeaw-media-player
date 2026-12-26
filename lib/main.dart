@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:webview_windows/webview_windows.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
@@ -39,6 +40,10 @@ class _PlayerPageState extends State<PlayerPage> {
   late final Player _player;
   late final VideoController _videoController;
   StreamSubscription<bool>? _completedSubscription;
+  late final WebviewController _webviewController;
+  final TextEditingController _browserAddressController = TextEditingController();
+  bool _webviewInitialized = false;
+  bool _showBrowser = false;
 
   final List<String> _playlist = [];
   int _currentIndex = -1;
@@ -64,6 +69,9 @@ class _PlayerPageState extends State<PlayerPage> {
     super.initState();
     _player = Player();
     _videoController = VideoController(_player);
+    _webviewController = WebviewController();
+    _browserAddressController.text = 'https://www.youtube.com';
+    unawaited(_initializeWebView());
     _completedSubscription = _player.stream.completed.listen((completed) {
       if (completed && !_handlingCompletion) {
         _handlingCompletion = true;
@@ -72,6 +80,184 @@ class _PlayerPageState extends State<PlayerPage> {
         });
       }
     });
+  }
+
+
+  Future<void> _initializeWebView() async {
+    try {
+      await _webviewController.initialize();
+      await _webviewController.setPopupWindowPolicy(
+        WebviewPopupWindowPolicy.deny,
+      );
+      if (!mounted) return;
+      setState(() => _webviewInitialized = true);
+      await _webviewController.loadUrl('https://www.youtube.com');
+    } catch (e) {
+      if (mounted) {
+        _message('เริ่มต้น Browser ไม่สำเร็จ: $e');
+      }
+    }
+  }
+
+  Future<void> _openBrowserUrl() async {
+    if (!_webviewInitialized) {
+      _message('Browser กำลังเริ่มต้น กรุณารอสักครู่');
+      return;
+    }
+
+    var url = _browserAddressController.text.trim();
+    if (url.isEmpty) return;
+    if (!url.contains('://')) {
+      url = 'https://$url';
+    }
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      _message('กรุณาใส่ URL เว็บไซต์ที่ถูกต้อง');
+      return;
+    }
+
+    try {
+      await _webviewController.loadUrl(uri.toString());
+    } catch (e) {
+      _message('เปิดเว็บไซต์ไม่สำเร็จ: $e');
+    }
+  }
+
+  Future<void> _openYouTube() async {
+    _browserAddressController.text = 'https://www.youtube.com';
+    await _openBrowserUrl();
+  }
+
+  Future<void> _searchYouTube(String query) async {
+    final value = query.trim();
+    if (value.isEmpty) {
+      _message('กรุณาพิมพ์ชื่อเพลง ศิลปิน หรือวิดีโอที่ต้องการค้นหา');
+      return;
+    }
+    final searchUrl = Uri.https(
+      'www.youtube.com',
+      '/results',
+      {'search_query': value},
+    );
+    _browserAddressController.text = searchUrl.toString();
+    if (!_webviewInitialized) {
+      _message('Browser กำลังเริ่มต้น กรุณารอสักครู่');
+      return;
+    }
+    try {
+      await _webviewController.loadUrl(searchUrl.toString());
+    } catch (e) {
+      _message('ค้นหา YouTube ไม่สำเร็จ: $e');
+    }
+  }
+
+  Widget _buildBrowser() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              IconButton(
+                tooltip: 'ย้อนกลับ',
+                onPressed: !_webviewInitialized
+                    ? null
+                    : () => _webviewController.goBack(),
+                icon: const Icon(Icons.arrow_back),
+              ),
+              IconButton(
+                tooltip: 'ไปข้างหน้า',
+                onPressed: !_webviewInitialized
+                    ? null
+                    : () => _webviewController.goForward(),
+                icon: const Icon(Icons.arrow_forward),
+              ),
+              IconButton(
+                tooltip: 'รีเฟรช',
+                onPressed: !_webviewInitialized
+                    ? null
+                    : () => _webviewController.reload(),
+                icon: const Icon(Icons.refresh),
+              ),
+              Expanded(
+                child: TextField(
+                  controller: _browserAddressController,
+                  keyboardType: TextInputType.url,
+                  textInputAction: TextInputAction.go,
+                  onSubmitted: (_) => _openBrowserUrl(),
+                  decoration: InputDecoration(
+                    hintText: 'ใส่ URL เว็บไซต์ เช่น youtube.com',
+                    isDense: true,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 12,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                onPressed: _openBrowserUrl,
+                child: const Text('ไป'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  decoration: InputDecoration(
+                    hintText: 'ค้นหาชื่อเพลง / ศิลปิน / วิดีโอบน YouTube',
+                    isDense: true,
+                    prefixIcon: const Icon(Icons.search),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 12,
+                    ),
+                  ),
+                  textInputAction: TextInputAction.search,
+                  onSubmitted: _searchYouTube,
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: () {
+                  // Search is handled by the dedicated YouTube search field.
+                  // This button opens YouTube when no query has been submitted.
+                  _openYouTube();
+                },
+                icon: const Icon(Icons.smart_display),
+                label: const Text('YouTube'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: Container(
+              width: double.infinity,
+              clipBehavior: Clip.antiAlias,
+              decoration: BoxDecoration(
+                color: Colors.black,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: !_webviewInitialized
+                  ? const Center(child: CircularProgressIndicator())
+                  : Webview(_webviewController),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _chooseFiles() async {
@@ -362,6 +548,8 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   void dispose() {
     _completedSubscription?.cancel();
+    _browserAddressController.dispose();
+    unawaited(_webviewController.dispose());
     _player.dispose();
     super.dispose();
   }
@@ -378,6 +566,15 @@ class _PlayerPageState extends State<PlayerPage> {
                     onPressed: _busy ? null : _chooseFiles,
                     icon: const Icon(Icons.playlist_add),
                     label: const Text('เพิ่มหลายไฟล์'),
+                  ),
+                  TextButton.icon(
+                    onPressed: () {
+                      setState(() => _showBrowser = !_showBrowser);
+                    },
+                    icon: Icon(
+                      _showBrowser ? Icons.music_note : Icons.language,
+                    ),
+                    label: Text(_showBrowser ? 'PLAYER' : 'BROWSER'),
                   ),
                   const SizedBox(width: 12),
                 ],
@@ -404,7 +601,9 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                 ],
               )
-            : Padding(
+            : _showBrowser
+                ? _buildBrowser()
+                : Padding(
                 padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
                 child: Column(
                   children: [

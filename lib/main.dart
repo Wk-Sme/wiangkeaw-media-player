@@ -57,6 +57,10 @@ class _PlayerPageState extends State<PlayerPage> {
   String _youtubeSearchUrl = 'https://www.youtube.com';
   String? _youtubeCurrentVideoId;
   StreamSubscription<dynamic>? _webMessageSubscription;
+  HttpServer? _youtubePlayerServer;
+  Uri? _youtubePlayerOrigin;
+  String _youtubePlaybackStatus = 'พร้อมเล่น';
+  String? _youtubeCurrentTitle;
 
   final List<String> _playlist = [];
   int _currentIndex = -1;
@@ -98,16 +102,85 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
 
+
+  // Local HTTP origin gives the YouTube iframe a Referer identity in WebView2.
+  Future<void> _startYouTubePlayerServer() async {
+    if (_youtubePlayerServer != null) return;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    _youtubePlayerServer = server;
+    _youtubePlayerOrigin = Uri(scheme: 'http', host: '127.0.0.1', port: server.port);
+
+    server.listen((request) async {
+      if (request.uri.path != '/player') {
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+        return;
+      }
+      final videoId = request.uri.queryParameters['v'] ?? '';
+      if (!RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(videoId)) {
+        request.response
+          ..statusCode = HttpStatus.badRequest
+          ..headers.contentType = ContentType.text
+          ..write('Invalid YouTube video ID');
+        await request.response.close();
+        return;
+      }
+      final origin = 'http://${_youtubePlayerOrigin!.host}:${_youtubePlayerOrigin!.port}';
+      final html = '''
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>WiangKaew YouTube Player</title>
+<style>html,body{margin:0;width:100%;height:100%;background:#000;overflow:hidden}
+#player{position:absolute;inset:0;width:100%;height:100%}</style>
+</head><body><div id="player"></div><script>
+function sendToFlutter(payload){
+  try{if(window.chrome&&window.chrome.webview){
+    window.chrome.webview.postMessage(JSON.stringify(payload));
+  }}catch(_){}
+}
+function onYouTubeIframeAPIReady(){
+  window.wkPlayer=new YT.Player('player',{
+    width:'100%',height:'100%',videoId:'$videoId',
+    playerVars:{autoplay:1,playsinline:1,rel:0,enablejsapi:1,origin:'$origin'},
+    events:{
+      onReady:function(){sendToFlutter({type:'wk_player_state',state:'พร้อมเล่น'});},
+      onStateChange:function(e){
+        const labels={'-1':'กำลังเตรียมวิดีโอ','0':'จบวิดีโอ','1':'กำลังเล่น',
+          '2':'หยุดชั่วคราว','3':'กำลังโหลด','5':'พร้อมเล่น'};
+        sendToFlutter({type:'wk_player_state',state:labels[String(e.data)]||'กำลังเล่น'});
+      },
+      onError:function(e){sendToFlutter({type:'wk_player_error',code:e.data});}
+    }
+  });
+}
+const api=document.createElement('script');
+api.src='https://www.youtube.com/iframe_api';
+document.head.appendChild(api);
+</script></body></html>
+''';
+      request.response
+        ..statusCode = HttpStatus.ok
+        ..headers.contentType = ContentType.html
+        ..headers.set('Cache-Control', 'no-store')
+        ..headers.set('Referrer-Policy', 'strict-origin-when-cross-origin')
+        ..write(html);
+      await request.response.close();
+    });
+  }
+
   Future<void> _initializeWebView() async {
     try {
+      await _startYouTubePlayerServer();
       await _webviewController.initialize();
       await _webviewController.setPopupWindowPolicy(
         WebviewPopupWindowPolicy.deny,
       );
 
-      // Intercept YouTube result clicks and send only the selected video ID
-      // back to Flutter. The actual video is opened in YouTube's official
-      // embedded-player endpoint, not in the full YouTube website.
+      // Intercept ordinary YouTube page result clicks. API search results are
+      // rendered by Flutter; selected videos use the local Referer-enabled page.
       await _webviewController.addScriptToExecuteOnDocumentCreated(r'''
         (() => {
           if (window.__wkYoutubeClickHookInstalled) return;
@@ -155,14 +228,25 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
+
   void _handleYouTubeWebMessage(dynamic message) {
     try {
       dynamic data = message;
       if (data is String) data = jsonDecode(data);
-      if (data is Map && data['type'] == 'wk_play_youtube') {
+      if (data is! Map) return;
+      if (data['type'] == 'wk_play_youtube') {
         final videoId = data['videoId']?.toString() ?? '';
         if (RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(videoId)) {
           unawaited(_playYouTubeVideo(videoId));
+        }
+      } else if (data['type'] == 'wk_player_state') {
+        final state = data['state']?.toString() ?? '';
+        if (mounted && state.isNotEmpty) setState(() => _youtubePlaybackStatus = state);
+      } else if (data['type'] == 'wk_player_error') {
+        final code = data['code']?.toString() ?? 'unknown';
+        if (mounted) {
+          setState(() => _youtubePlaybackStatus = 'YouTube Error $code');
+          _message('YouTube เล่นวิดีโอนี้ไม่ได้ (Error $code) วิดีโออาจจำกัดการฝัง');
         }
       }
     } catch (_) {
@@ -170,33 +254,30 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
-  Future<void> _playYouTubeVideo(String videoId) async {
-    if (!_webviewInitialized) {
+
+  Future<void> _playYouTubeVideo(String videoId, {String? title}) async {
+    if (!_webviewInitialized || _youtubePlayerOrigin == null) {
       _message('YouTube Player กำลังเริ่มต้น กรุณารอสักครู่');
       return;
     }
-
+    if (!RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(videoId)) {
+      _message('YouTube Video ID ไม่ถูกต้อง');
+      return;
+    }
     try {
       await _player.pause();
-      setState(() {
-        _youtubeCurrentVideoId = videoId;
-        _youtubeShowingPlayer = true;
-      });
-
-      final embedUrl = Uri.https(
-        'www.youtube.com',
-        '/embed/$videoId',
-        {
-          'autoplay': '1',
-          'playsinline': '1',
-          'rel': '0',
-          'enablejsapi': '1',
-        },
-      );
-      await _webviewController.loadUrl(embedUrl.toString());
-
-      // Apply the current app volume after the embedded player has loaded.
-      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      if (mounted) {
+        setState(() {
+          _youtubeCurrentVideoId = videoId;
+          _youtubeCurrentTitle = title;
+          _youtubePlaybackStatus = 'กำลังเปิดวิดีโอ';
+          _youtubeShowingPlayer = true;
+        });
+      }
+      final playerUri = _youtubePlayerOrigin!
+          .replace(path: '/player', queryParameters: {'v': videoId});
+      await _webviewController.loadUrl(playerUri.toString());
+      await Future<void>.delayed(const Duration(milliseconds: 1800));
       await _setYouTubeWebViewVolume(_volume);
     } catch (e) {
       _message('เปิดวิดีโอ YouTube ไม่สำเร็จ: $e');
@@ -206,18 +287,18 @@ class _PlayerPageState extends State<PlayerPage> {
   Future<void> _setYouTubeWebViewVolume(double value) async {
     if (!_webviewInitialized || !_youtubeShowingPlayer) return;
     try {
-      final jsVolume = (value / 100.0).toStringAsFixed(2);
-      await _webviewController.executeScript('''
+      final volume = value.round().clamp(0, 100);
+      await _webviewController.executeScript("""
         (() => {
-          const video = document.querySelector('video');
-          if (!video) return false;
-          video.volume = $jsVolume;
-          video.muted = ($jsVolume === '0.00');
-          return true;
+          if (window.wkPlayer && typeof window.wkPlayer.setVolume === 'function') {
+            window.wkPlayer.setVolume($volume);
+            return true;
+          }
+          return false;
         })();
-      ''');
+      """);
     } catch (_) {
-      // The YouTube player may not expose its media element on every build.
+      // The IFrame API may not be ready yet; playback itself is unaffected.
     }
   }
 
@@ -408,7 +489,7 @@ class _PlayerPageState extends State<PlayerPage> {
           title: Text(title, maxLines: 2, overflow: TextOverflow.ellipsis),
           subtitle: Text(channel, maxLines: 1, overflow: TextOverflow.ellipsis),
           trailing: const Icon(Icons.play_circle_outline, color: Color(0xFF16B8A6)),
-          onTap: () => _playYouTubeVideo(videoId),
+          onTap: () => _playYouTubeVideo(videoId, title: title),
         );
       },
     );
@@ -981,6 +1062,8 @@ class _PlayerPageState extends State<PlayerPage> {
     _youtubeSearchController.dispose();
     _youtubeDirectController.dispose();
     unawaited(_webviewController.dispose());
+    final server = _youtubePlayerServer;
+    if (server != null) unawaited(server.close(force: true));
     _player.dispose();
     super.dispose();
   }
@@ -1097,7 +1180,7 @@ class _PlayerPageState extends State<PlayerPage> {
                             _showBrowser
                                 ? (_youtubeCurrentVideoId == null
                                     ? 'YouTube · เลือกวิดีโอจากผลการค้นหา'
-                                    : 'YouTube · $_youtubeCurrentVideoId')
+                                    : 'YouTube · ${_youtubeCurrentTitle ?? _youtubeCurrentVideoId} · $_youtubePlaybackStatus')
                                 : _title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,

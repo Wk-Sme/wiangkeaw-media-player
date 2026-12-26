@@ -420,6 +420,43 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
+  Future<void> _openBrowserUrl() async {
+    if (!_webviewInitialized) {
+      _message('เบราว์เซอร์กำลังเริ่มต้น กรุณารอสักครู่');
+      return;
+    }
+
+    var raw = _browserAddressController.text.trim();
+    if (raw.isEmpty) {
+      _message('กรุณากรอก URL ที่ต้องการเปิด');
+      return;
+    }
+
+    // Allow users to enter youtube.com without manually typing https://.
+    if (!raw.contains('://')) {
+      raw = 'https://$raw';
+    }
+
+    final uri = Uri.tryParse(raw);
+    if (uri == null ||
+        !uri.hasAuthority ||
+        (uri.scheme != 'http' && uri.scheme != 'https')) {
+      _message('URL ไม่ถูกต้อง กรุณาใช้ที่อยู่เว็บไซต์ http หรือ https');
+      return;
+    }
+
+    try {
+      await _webviewController.loadUrl(uri.toString());
+      if (!mounted) return;
+      setState(() {
+        _youtubeShowingPlayer = false;
+        _youtubeCurrentVideoId = null;
+      });
+    } catch (e) {
+      _message('เปิดเว็บไซต์ไม่สำเร็จ: $e');
+    }
+  }
+
   Future<void> _setPlayerVolume(double value) async {
     final nextVolume = value.clamp(0.0, 100.0).toDouble();
 

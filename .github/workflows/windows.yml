@@ -1,4 +1,4 @@
- name: WiangKaew Media Player Windows Installer
+name: WiangKaew Media Player Windows Installer
 
 on:
   push:

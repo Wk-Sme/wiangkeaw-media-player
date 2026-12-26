@@ -1105,10 +1105,21 @@ document.head.appendChild(api);
                 children: [
                   Container(
                     color: Colors.black,
-                    child: Video(
-                      controller: _videoController,
-                      fit: BoxFit.contain,
-                    ),
+                    child: _showBrowser && _youtubeShowingPlayer
+                        ? (_webviewInitialized
+                            ? Webview(_webviewController)
+                            : const Center(child: CircularProgressIndicator()))
+                        : (_isVideo && _currentPath != null
+                            ? Video(
+                                controller: _videoController,
+                                // Keep the complete portrait frame visible.
+                                // BoxFit.contain uses the available screen height
+                                // without cropping the top or bottom of the movie.
+                                fit: BoxFit.contain,
+                              )
+                            : const Center(
+                                child: Text('ไม่มีวิดีโอที่กำลังเล่น'),
+                              )),
                   ),
                   Positioned(
                     top: 12,
@@ -1308,10 +1319,11 @@ document.head.appendChild(api);
                           icon: const Icon(Icons.stop),
                         ),
                         IconButton(
-                          tooltip: 'เต็มหน้าจอวิดีโอ',
-                          onPressed: !_isVideo || _currentPath == null
-                              ? null
-                              : () => setState(() => _fullscreen = true),
+                          tooltip: 'เต็มหน้าจอวิดีโอ (รวม YouTube แนวตั้ง)',
+                          onPressed: (_showBrowser && _youtubeShowingPlayer && _webviewInitialized) ||
+                                  (!_showBrowser && _isVideo && _currentPath != null)
+                              ? () => setState(() => _fullscreen = true)
+                              : null,
                           icon: const Icon(Icons.fullscreen),
                         ),
                       ],

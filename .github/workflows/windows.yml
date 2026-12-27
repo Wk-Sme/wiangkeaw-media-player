@@ -26,7 +26,6 @@ jobs:
       - name: Generate Windows project files
         run: flutter create --platforms=windows .
 
-      # Preserve the MSVC coroutine compatibility workaround already used by this repository.
       - name: Fix MSVC coroutine compatibility
         shell: pwsh
         run: |
@@ -56,6 +55,24 @@ jobs:
         shell: pwsh
         run: choco install innosetup --yes --no-progress
 
+      - name: Locate Inno Setup compiler
+        id: inno
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:ChocolateyInstall\bin\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (!$iscc) {
+            $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($command) { $iscc = $command.Source }
+          }
+          if (!$iscc) { throw "Inno Setup compiler ISCC.exe was not found." }
+          "path=$iscc" >> $env:GITHUB_OUTPUT
+          Write-Host "Using Inno Setup compiler: $iscc"
+
       - name: Download WebView2 bootstrapper
         shell: pwsh
         run: |
@@ -63,19 +80,29 @@ jobs:
           Invoke-WebRequest `
             -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" `
             -OutFile "build/installer/prerequisites/MicrosoftEdgeWebView2Setup.exe"
+          if (!(Test-Path "build/installer/prerequisites/MicrosoftEdgeWebView2Setup.exe")) {
+            throw "WebView2 bootstrapper download failed."
+          }
 
       - name: Build Windows Setup.exe
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "build/installer" | Out-Null
+          $iss = "windows/installer/wiangkeaw_media_player.iss"
+          if (!(Test-Path $iss)) { throw "Installer script is missing: $iss" }
           $appDir = (Resolve-Path "build/windows/x64/runner/Release").Path
           $webviewInstaller = (Resolve-Path "build/installer/prerequisites/MicrosoftEdgeWebView2Setup.exe").Path
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
+          New-Item -ItemType Directory -Force -Path "build/installer" | Out-Null
+          & "${{ steps.inno.outputs.path }}" `
             "/DAppSource=$appDir" `
             "/DWebView2Bootstrapper=$webviewInstaller" `
-            "windows/installer/wiangkeaw_media_player.iss"
+            "/Obuild/installer" `
+            "/FWiangKaew-Media-Player-Setup" `
+            $iss
           if ($LASTEXITCODE -ne 0) {
             throw "Inno Setup failed with exit code $LASTEXITCODE"
+          }
+          if (!(Test-Path "build/installer/WiangKaew-Media-Player-Setup.exe")) {
+            throw "Setup.exe was not created."
           }
 
       - name: Package portable version

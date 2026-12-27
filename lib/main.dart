@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -90,6 +91,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _videoController = VideoController(_player);
     _webviewController = WebviewController();
     _browserAddressController.text = 'https://www.youtube.com';
+    unawaited(_loadSavedYouTubeApiKey());
     unawaited(_initializeWebView());
     _completedSubscription = _player.stream.completed.listen((completed) {
       if (completed && !_handlingCompletion) {
@@ -386,6 +388,18 @@ document.head.appendChild(api);
     }
   }
 
+  // Load the YouTube Data API key saved on this Windows computer.
+  Future<void> _loadSavedYouTubeApiKey() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedKey = prefs.getString('youtube_data_api_v3_key') ?? '';
+      if (!mounted) return;
+      setState(() => _youtubeApiKey = savedKey.trim());
+    } catch (e) {
+      debugPrint('Could not load saved YouTube API key: $e');
+    }
+  }
+
   Future<void> _showYouTubeApiKeyDialog() async {
     final controller = TextEditingController(text: _youtubeApiKey);
     await showDialog<void>(
@@ -411,12 +425,26 @@ document.head.appendChild(api);
             child: const Text('ยกเลิก'),
           ),
           FilledButton(
-            onPressed: () {
-              setState(() => _youtubeApiKey = controller.text.trim());
-              Navigator.pop(dialogContext);
-              _message(_youtubeApiKey.isEmpty
-                  ? 'ยังไม่ได้กำหนด API Key'
-                  : 'รับ API Key แล้ว (เก็บไว้ในหน่วยความจำของแอปจนกว่าจะปิด)');
+            onPressed: () async {
+              final newKey = controller.text.trim();
+              try {
+                final prefs = await SharedPreferences.getInstance();
+                if (newKey.isEmpty) {
+                  await prefs.remove('youtube_data_api_v3_key');
+                } else {
+                  await prefs.setString('youtube_data_api_v3_key', newKey);
+                }
+                if (!mounted || !dialogContext.mounted) return;
+                setState(() => _youtubeApiKey = newKey);
+                Navigator.pop(dialogContext);
+                _message(newKey.isEmpty
+                    ? 'ลบ API Key ที่บันทึกไว้แล้ว'
+                    : 'บันทึก API Key ในเครื่องแล้ว เปิดโปรแกรมครั้งต่อไปไม่ต้องกรอกใหม่');
+              } catch (e) {
+                if (dialogContext.mounted) {
+                  _message('บันทึก API Key ไม่สำเร็จ: $e');
+                }
+              }
             },
             child: const Text('บันทึก'),
           ),

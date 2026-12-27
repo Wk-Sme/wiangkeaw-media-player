@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:webview_windows/webview_windows.dart';
@@ -6,6 +7,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:http/http.dart' as http;
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -42,8 +44,23 @@ class _PlayerPageState extends State<PlayerPage> {
   StreamSubscription<bool>? _completedSubscription;
   late final WebviewController _webviewController;
   final TextEditingController _browserAddressController = TextEditingController();
+  final TextEditingController _youtubeSearchController = TextEditingController();
+  final TextEditingController _youtubeDirectController = TextEditingController();
+  String _youtubeApiKey = '';
+  int _youtubeMode = 0; // 0: search + play, 1: search/list, 2: embedded player only
+  bool _youtubeSearching = false;
+  String? _youtubeSearchError;
+  List<Map<String, dynamic>> _youtubeResults = []; 
   bool _webviewInitialized = false;
   bool _showBrowser = false;
+  bool _youtubeShowingPlayer = false;
+  String _youtubeSearchUrl = 'https://www.youtube.com';
+  String? _youtubeCurrentVideoId;
+  StreamSubscription<dynamic>? _webMessageSubscription;
+  HttpServer? _youtubePlayerServer;
+  Uri? _youtubePlayerOrigin;
+  String _youtubePlaybackStatus = 'พร้อมเล่น';
+  String? _youtubeCurrentTitle;
 
   final List<String> _playlist = [];
   int _currentIndex = -1;
@@ -85,115 +102,504 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
 
+
+  // Local HTTP origin gives the YouTube iframe a Referer identity in WebView2.
+  Future<void> _startYouTubePlayerServer() async {
+    if (_youtubePlayerServer != null) return;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    _youtubePlayerServer = server;
+    _youtubePlayerOrigin = Uri(scheme: 'http', host: '127.0.0.1', port: server.port);
+
+    server.listen((request) async {
+      if (request.uri.path != '/player') {
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+        return;
+      }
+      final videoId = request.uri.queryParameters['v'] ?? '';
+      if (!RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(videoId)) {
+        request.response
+          ..statusCode = HttpStatus.badRequest
+          ..headers.contentType = ContentType.text
+          ..write('Invalid YouTube video ID');
+        await request.response.close();
+        return;
+      }
+      final origin = 'http://${_youtubePlayerOrigin!.host}:${_youtubePlayerOrigin!.port}';
+      final html = '''
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>WiangKaew YouTube Player</title>
+<style>html,body{margin:0;width:100%;height:100%;background:#000;overflow:hidden}
+#player{position:absolute;inset:0;width:100%;height:100%}</style>
+</head><body><div id="player"></div><script>
+function sendToFlutter(payload){
+  try{if(window.chrome&&window.chrome.webview){
+    window.chrome.webview.postMessage(JSON.stringify(payload));
+  }}catch(_){}
+}
+function onYouTubeIframeAPIReady(){
+  window.wkPlayer=new YT.Player('player',{
+    width:'100%',height:'100%',videoId:'$videoId',
+    playerVars:{autoplay:1,playsinline:1,rel:0,enablejsapi:1,origin:'$origin'},
+    events:{
+      onReady:function(){sendToFlutter({type:'wk_player_state',state:'พร้อมเล่น'});},
+      onStateChange:function(e){
+        const labels={'-1':'กำลังเตรียมวิดีโอ','0':'จบวิดีโอ','1':'กำลังเล่น',
+          '2':'หยุดชั่วคราว','3':'กำลังโหลด','5':'พร้อมเล่น'};
+        sendToFlutter({type:'wk_player_state',state:labels[String(e.data)]||'กำลังเล่น'});
+      },
+      onError:function(e){sendToFlutter({type:'wk_player_error',code:e.data});}
+    }
+  });
+}
+const api=document.createElement('script');
+api.src='https://www.youtube.com/iframe_api';
+document.head.appendChild(api);
+</script></body></html>
+''';
+      request.response
+        ..statusCode = HttpStatus.ok
+        ..headers.contentType = ContentType.html
+        ..headers.set('Cache-Control', 'no-store')
+        ..headers.set('Referrer-Policy', 'strict-origin-when-cross-origin')
+        ..write(html);
+      await request.response.close();
+    });
+  }
+
   Future<void> _initializeWebView() async {
     try {
+      await _startYouTubePlayerServer();
       await _webviewController.initialize();
       await _webviewController.setPopupWindowPolicy(
         WebviewPopupWindowPolicy.deny,
       );
+
+      // Intercept ordinary YouTube page result clicks. API search results are
+      // rendered by Flutter; selected videos use the local Referer-enabled page.
+      await _webviewController.addScriptToExecuteOnDocumentCreated(r'''
+        (() => {
+          if (window.__wkYoutubeClickHookInstalled) return;
+          window.__wkYoutubeClickHookInstalled = true;
+
+          document.addEventListener('click', (event) => {
+            const anchor = event.target && event.target.closest
+              ? event.target.closest('a')
+              : null;
+            if (!anchor || !anchor.href) return;
+
+            let url;
+            try { url = new URL(anchor.href, location.href); }
+            catch (_) { return; }
+
+            let videoId = url.searchParams.get('v');
+            if (!videoId && url.hostname.endsWith('youtu.be')) {
+              videoId = url.pathname.replace(/^\/+/, '').split('/')[0];
+            }
+
+            if (videoId && /^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+              event.preventDefault();
+              event.stopPropagation();
+              event.stopImmediatePropagation();
+              window.chrome.webview.postMessage(JSON.stringify({
+                type: 'wk_play_youtube',
+                videoId: videoId
+              }));
+            }
+          }, true);
+        })();
+      ''');
+
+      _webMessageSubscription = _webviewController.webMessage.listen(
+        _handleYouTubeWebMessage,
+      );
+
       if (!mounted) return;
       setState(() => _webviewInitialized = true);
       await _webviewController.loadUrl('https://www.youtube.com');
     } catch (e) {
       if (mounted) {
-        _message('เริ่มต้น Browser ไม่สำเร็จ: $e');
+        _message('เริ่มต้น YouTube Player ไม่สำเร็จ: $e');
       }
     }
   }
 
-  Future<void> _openBrowserUrl() async {
-    if (!_webviewInitialized) {
-      _message('Browser กำลังเริ่มต้น กรุณารอสักครู่');
-      return;
-    }
 
-    var url = _browserAddressController.text.trim();
-    if (url.isEmpty) return;
-    if (!url.contains('://')) {
-      url = 'https://$url';
-    }
-    final uri = Uri.tryParse(url);
-    if (uri == null ||
-        (uri.scheme != 'http' && uri.scheme != 'https') ||
-        uri.host.isEmpty) {
-      _message('กรุณาใส่ URL เว็บไซต์ที่ถูกต้อง');
-      return;
-    }
-
+  void _handleYouTubeWebMessage(dynamic message) {
     try {
-      await _webviewController.loadUrl(uri.toString());
+      dynamic data = message;
+      if (data is String) data = jsonDecode(data);
+      if (data is! Map) return;
+      if (data['type'] == 'wk_play_youtube') {
+        final videoId = data['videoId']?.toString() ?? '';
+        if (RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(videoId)) {
+          unawaited(_playYouTubeVideo(videoId));
+        }
+      } else if (data['type'] == 'wk_player_state') {
+        final state = data['state']?.toString() ?? '';
+        if (mounted && state.isNotEmpty) setState(() => _youtubePlaybackStatus = state);
+      } else if (data['type'] == 'wk_player_error') {
+        final code = data['code']?.toString() ?? 'unknown';
+        if (mounted) {
+          setState(() => _youtubePlaybackStatus = 'YouTube Error $code');
+          _message('YouTube เล่นวิดีโอนี้ไม่ได้ (Error $code) วิดีโออาจจำกัดการฝัง');
+        }
+      }
+    } catch (_) {
+      // Ignore unrelated WebView messages.
+    }
+  }
+
+
+  Future<void> _playYouTubeVideo(String videoId, {String? title}) async {
+    if (!_webviewInitialized || _youtubePlayerOrigin == null) {
+      _message('YouTube Player กำลังเริ่มต้น กรุณารอสักครู่');
+      return;
+    }
+    if (!RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(videoId)) {
+      _message('YouTube Video ID ไม่ถูกต้อง');
+      return;
+    }
+    try {
+      await _player.pause();
+      if (mounted) {
+        setState(() {
+          _youtubeCurrentVideoId = videoId;
+          _youtubeCurrentTitle = title;
+          _youtubePlaybackStatus = 'กำลังเปิดวิดีโอ';
+          _youtubeShowingPlayer = true;
+        });
+      }
+      final playerUri = _youtubePlayerOrigin!
+          .replace(path: '/player', queryParameters: {'v': videoId});
+      await _webviewController.loadUrl(playerUri.toString());
+      await Future<void>.delayed(const Duration(milliseconds: 1800));
+      await _setYouTubeWebViewVolume(_volume);
     } catch (e) {
-      _message('เปิดเว็บไซต์ไม่สำเร็จ: $e');
+      _message('เปิดวิดีโอ YouTube ไม่สำเร็จ: $e');
+    }
+  }
+
+  Future<void> _setYouTubeWebViewVolume(double value) async {
+    if (!_webviewInitialized || !_youtubeShowingPlayer) return;
+    try {
+      final volume = value.round().clamp(0, 100);
+      await _webviewController.executeScript("""
+        (() => {
+          if (window.wkPlayer && typeof window.wkPlayer.setVolume === 'function') {
+            window.wkPlayer.setVolume($volume);
+            return true;
+          }
+          return false;
+        })();
+      """);
+    } catch (_) {
+      // The IFrame API may not be ready yet; playback itself is unaffected.
+    }
+  }
+
+  Future<void> _returnToYouTubeSearch() async {
+    if (!_webviewInitialized) return;
+    try {
+      setState(() {
+        _youtubeShowingPlayer = false;
+        _youtubeCurrentVideoId = null;
+      });
+      if (_youtubeMode != 1) {
+        await _webviewController.loadUrl(_youtubeSearchUrl);
+      }
+    } catch (e) {
+      _message('กลับไปหน้าค้นหา YouTube ไม่สำเร็จ: $e');
     }
   }
 
   Future<void> _openYouTube() async {
     _browserAddressController.text = 'https://www.youtube.com';
-    await _openBrowserUrl();
+    _youtubeSearchUrl = 'https://www.youtube.com';
+    if (!_webviewInitialized) {
+      _message('YouTube กำลังเริ่มต้น กรุณารอสักครู่');
+      return;
+    }
+    setState(() {
+      _youtubeShowingPlayer = false;
+      _youtubeCurrentVideoId = null;
+    });
+    await _webviewController.loadUrl(_youtubeSearchUrl);
   }
 
   Future<void> _searchYouTube(String query) async {
     final value = query.trim();
     if (value.isEmpty) {
-      _message('กรุณาพิมพ์ชื่อเพลง ศิลปิน หรือวิดีโอที่ต้องการค้นหา');
+      _message('กรุณาพิมพ์ชื่อเพลงหรือศิลปินที่ต้องการค้นหา');
       return;
     }
-    final searchUrl = Uri.https(
-      'www.youtube.com',
-      '/results',
-      {'search_query': value},
-    );
-    _browserAddressController.text = searchUrl.toString();
-    if (mounted) setState(() => _showBrowser = true);
-    if (!_webviewInitialized) {
-      _message('Browser กำลังเริ่มต้น กรุณารอสักครู่');
+    if (_youtubeApiKey.trim().isEmpty) {
+      _message('กรุณาใส่ YouTube Data API v3 Key ก่อนค้นหา');
+      await _showYouTubeApiKeyDialog();
       return;
+    }
+    if (mounted) {
+      setState(() {
+        _youtubeSearching = true;
+        _youtubeSearchError = null;
+        _youtubeResults = [];
+        _youtubeShowingPlayer = false;
+        _youtubeCurrentVideoId = null;
+      });
     }
     try {
-      await _webviewController.loadUrl(searchUrl.toString());
+      final uri = Uri.https('www.googleapis.com', '/youtube/v3/search', {
+        'part': 'snippet',
+        'type': 'video',
+        'maxResults': '20',
+        'q': value,
+        'key': _youtubeApiKey.trim(),
+        'safeSearch': 'moderate',
+      });
+      final response = await http.get(uri).timeout(const Duration(seconds: 20));
+      final body = jsonDecode(response.body);
+      if (response.statusCode != 200) {
+        final message = body is Map
+            ? (body['error']?['message']?.toString() ?? 'HTTP ${response.statusCode}')
+            : 'HTTP ${response.statusCode}';
+        throw Exception(message);
+      }
+      final items = (body['items'] as List? ?? const [])
+          .whereType<Map>()
+          .map((item) => Map<String, dynamic>.from(item))
+          .where((item) => (item['id']?['videoId'] ?? '').toString().isNotEmpty)
+          .toList();
+      if (!mounted) return;
+      setState(() => _youtubeResults = items);
+      if (items.isEmpty) _message('ไม่พบวิดีโอที่ตรงกับคำค้นหา');
     } catch (e) {
-      _message('ค้นหา YouTube ไม่สำเร็จ: $e');
+      if (mounted) {
+        setState(() => _youtubeSearchError = e.toString());
+        _message('ค้นหา YouTube ไม่สำเร็จ: $e');
+      }
+    } finally {
+      if (mounted) setState(() => _youtubeSearching = false);
     }
+  }
+
+  Future<void> _showYouTubeApiKeyDialog() async {
+    final controller = TextEditingController(text: _youtubeApiKey);
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('YouTube Data API v3 Key'),
+        content: SizedBox(
+          width: 460,
+          child: TextField(
+            controller: controller,
+            obscureText: true,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: 'API Key',
+              hintText: 'วาง Google API Key ที่นี่',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('ยกเลิก'),
+          ),
+          FilledButton(
+            onPressed: () {
+              setState(() => _youtubeApiKey = controller.text.trim());
+              Navigator.pop(dialogContext);
+              _message(_youtubeApiKey.isEmpty
+                  ? 'ยังไม่ได้กำหนด API Key'
+                  : 'รับ API Key แล้ว (เก็บไว้ในหน่วยความจำของแอปจนกว่าจะปิด)');
+            },
+            child: const Text('บันทึก'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+  }
+
+  Future<void> _playDirectYouTubeEntry() async {
+    final raw = _youtubeDirectController.text.trim();
+    if (raw.isEmpty) {
+      _message('กรุณาใส่ YouTube Video ID หรือ URL');
+      return;
+    }
+    String? videoId;
+    if (RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(raw)) {
+      videoId = raw;
+    } else {
+      final uri = Uri.tryParse(raw);
+      if (uri != null) {
+        videoId = uri.queryParameters['v'];
+        if ((videoId == null || videoId.isEmpty) && uri.host.endsWith('youtu.be')) {
+          videoId = uri.pathSegments.isNotEmpty ? uri.pathSegments.first : null;
+        }
+        if ((videoId == null || videoId.isEmpty) && uri.pathSegments.length >= 2 &&
+            uri.pathSegments.first == 'embed') {
+          videoId = uri.pathSegments[1];
+        }
+      }
+    }
+    if (videoId == null || !RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(videoId)) {
+      _message('ไม่พบ Video ID ที่ถูกต้องใน URL');
+      return;
+    }
+    await _playYouTubeVideo(videoId);
+  }
+
+  Widget _buildYouTubeResults({bool compact = false}) {
+    if (_youtubeSearching) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_youtubeSearchError != null) {
+      return Center(child: Text(_youtubeSearchError!, textAlign: TextAlign.center));
+    }
+    if (_youtubeResults.isEmpty) {
+      return const Center(
+        child: Text('ค้นหาเพลงเพื่อแสดงรายการวิดีโอ', style: TextStyle(color: Colors.white54)),
+      );
+    }
+    return ListView.separated(
+      itemCount: _youtubeResults.length,
+      separatorBuilder: (_, __) => const Divider(height: 1, color: Colors.white12),
+      itemBuilder: (context, index) {
+        final item = _youtubeResults[index];
+        final snippet = Map<String, dynamic>.from(item['snippet'] as Map? ?? const {});
+        final videoId = item['id']?['videoId']?.toString() ?? '';
+        final title = snippet['title']?.toString() ?? 'Untitled video';
+        final channel = snippet['channelTitle']?.toString() ?? '';
+        final thumbnails = snippet['thumbnails'] as Map?;
+        final medium = thumbnails?['medium'] as Map?;
+        final thumb = medium?['url']?.toString();
+        return ListTile(
+          dense: compact,
+          leading: thumb == null
+              ? const Icon(Icons.video_library_outlined)
+              : Image.network(thumb, width: compact ? 76 : 112, height: compact ? 44 : 64,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) => const Icon(Icons.video_library_outlined)),
+          title: Text(title, maxLines: 2, overflow: TextOverflow.ellipsis),
+          subtitle: Text(channel, maxLines: 1, overflow: TextOverflow.ellipsis),
+          trailing: const Icon(Icons.play_circle_outline, color: Color(0xFF16B8A6)),
+          onTap: () => _playYouTubeVideo(videoId, title: title),
+        );
+      },
+    );
   }
 
   Widget _buildYouTubeSearchBar() {
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          IconButton(
-            tooltip: 'ย้อนกลับใน YouTube',
-            onPressed: !_webviewInitialized
-                ? null
-                : () => _webviewController.goBack(),
-            icon: const Icon(Icons.arrow_back),
-          ),
-          Expanded(
-            child: TextField(
-              textInputAction: TextInputAction.search,
-              onSubmitted: _searchYouTube,
-              decoration: InputDecoration(
-                hintText: 'ค้นหาเพลง / ศิลปิน / วิดีโอ YouTube',
-                prefixIcon: const Icon(Icons.search),
-                isDense: true,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
+          Row(
+            children: [
+              if (_youtubeShowingPlayer)
+                IconButton(
+                  tooltip: 'กลับไปผลการค้นหา',
+                  onPressed: _returnToYouTubeSearch,
+                  icon: const Icon(Icons.arrow_back),
                 ),
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 12,
+              const Icon(Icons.smart_display, color: Color(0xFF16B8A6)),
+              const SizedBox(width: 8),
+              const Text('YOUTUBE MODE'),
+              const SizedBox(width: 12),
+              Expanded(
+                child: DropdownButtonFormField<int>(
+                  value: _youtubeMode,
+                  isDense: true,
+                  decoration: const InputDecoration(
+                    border: OutlineInputBorder(),
+                    contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 0, child: Text('ค้นหา + เล่นในแอป')),
+                    DropdownMenuItem(value: 1, child: Text('ค้นหา + รายการเพลง')),
+                    DropdownMenuItem(value: 2, child: Text('Embedded Player อย่างเดียว')),
+                  ],
+                  onChanged: (value) {
+                    if (value == null) return;
+                    setState(() {
+                      _youtubeMode = value;
+                      _youtubeShowingPlayer = false;
+                      _youtubeCurrentVideoId = null;
+                    });
+                  },
                 ),
               ),
+              const SizedBox(width: 8),
+              IconButton(
+                tooltip: 'ตั้งค่า YouTube API Key',
+                onPressed: _showYouTubeApiKeyDialog,
+                icon: const Icon(Icons.key),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (_youtubeMode == 2)
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _youtubeDirectController,
+                    textInputAction: TextInputAction.go,
+                    onSubmitted: (_) => _playDirectYouTubeEntry(),
+                    decoration: const InputDecoration(
+                      hintText: 'วาง YouTube URL หรือ Video ID',
+                      prefixIcon: Icon(Icons.link),
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(onPressed: _playDirectYouTubeEntry, child: const Text('เล่น')),
+              ],
+            )
+          else
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _youtubeSearchController,
+                    textInputAction: TextInputAction.search,
+                    onSubmitted: _searchYouTube,
+                    decoration: const InputDecoration(
+                      hintText: 'ค้นหาชื่อเพลง / ศิลปิน / วิดีโอ',
+                      prefixIcon: Icon(Icons.search),
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: _youtubeSearching
+                      ? null
+                      : () => _searchYouTube(_youtubeSearchController.text),
+                  child: const Text('ค้นหา'),
+                ),
+              ],
             ),
-          ),
-          const SizedBox(width: 8),
-          IconButton(
-            tooltip: 'รีเฟรช YouTube',
-            onPressed: !_webviewInitialized
-                ? null
-                : () => _webviewController.reload(),
-            icon: const Icon(Icons.refresh),
-          ),
+          if (_youtubeMode == 0 && _youtubeResults.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            SizedBox(height: 150, child: _buildYouTubeResults(compact: true)),
+          ],
+          if (_youtubeApiKey.isEmpty && _youtubeMode != 2)
+            const Padding(
+              padding: EdgeInsets.only(top: 5),
+              child: Text('ยังไม่ได้ใส่ API Key — กดไอคอนกุญแจเพื่อตั้งค่า',
+                  style: TextStyle(fontSize: 11, color: Colors.orangeAccent)),
+            ),
         ],
       ),
     );
@@ -306,13 +712,61 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
-  Future<void> _setPlayerVolume(double value) async {
-    setState(() => _volume = value.clamp(0.0, 100.0));
-    try {
-      await _player.setVolume(_volume);
-    } catch (e) {
-      _message('ปรับระดับเสียงไม่สำเร็จ: $e');
+  Future<void> _openBrowserUrl() async {
+    if (!_webviewInitialized) {
+      _message('เบราว์เซอร์กำลังเริ่มต้น กรุณารอสักครู่');
+      return;
     }
+
+    var raw = _browserAddressController.text.trim();
+    if (raw.isEmpty) {
+      _message('กรุณากรอก URL ที่ต้องการเปิด');
+      return;
+    }
+
+    // Allow users to enter youtube.com without manually typing https://.
+    if (!raw.contains('://')) {
+      raw = 'https://$raw';
+    }
+
+    final uri = Uri.tryParse(raw);
+    if (uri == null ||
+        !uri.hasAuthority ||
+        (uri.scheme != 'http' && uri.scheme != 'https')) {
+      _message('URL ไม่ถูกต้อง กรุณาใช้ที่อยู่เว็บไซต์ http หรือ https');
+      return;
+    }
+
+    try {
+      await _webviewController.loadUrl(uri.toString());
+      if (!mounted) return;
+      setState(() {
+        _youtubeShowingPlayer = false;
+        _youtubeCurrentVideoId = null;
+      });
+    } catch (e) {
+      _message('เปิดเว็บไซต์ไม่สำเร็จ: $e');
+    }
+  }
+
+  Future<void> _setPlayerVolume(double value) async {
+    final nextVolume = value.clamp(0.0, 100.0).toDouble();
+
+    // Update the slider immediately while the user is dragging it.
+    if (mounted) {
+      setState(() => _volume = nextVolume);
+    }
+
+    // Control MP3/MP4 playback through media_kit.
+    try {
+      await _player.setVolume(nextVolume);
+    } catch (e) {
+      _message('ปรับระดับเสียง MP3/MP4 ไม่สำเร็จ: $e');
+    }
+
+    // YouTube is inside WebView, so control its HTML5 video element separately.
+    // This changes playback volume only; it does not remove or bypass ads.
+    await _setYouTubeWebViewVolume(nextVolume);
   }
 
   Future<void> _chooseFiles() async {
@@ -603,8 +1057,13 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   void dispose() {
     _completedSubscription?.cancel();
+    _webMessageSubscription?.cancel();
     _browserAddressController.dispose();
+    _youtubeSearchController.dispose();
+    _youtubeDirectController.dispose();
     unawaited(_webviewController.dispose());
+    final server = _youtubePlayerServer;
+    if (server != null) unawaited(server.close(force: true));
     _player.dispose();
     super.dispose();
   }
@@ -678,9 +1137,11 @@ class _PlayerPageState extends State<PlayerPage> {
                         ),
                         clipBehavior: Clip.antiAlias,
                         child: _showBrowser
-                            ? (!_webviewInitialized
-                                ? const Center(child: CircularProgressIndicator())
-                                : Webview(_webviewController))
+                            ? (_youtubeMode == 1 && !_youtubeShowingPlayer
+                                ? _buildYouTubeResults()
+                                : (!_webviewInitialized
+                                    ? const Center(child: CircularProgressIndicator())
+                                    : Webview(_webviewController)))
                             : _isVideo && _currentPath != null
                             ? Video(
                                 controller: _videoController,
@@ -716,7 +1177,11 @@ class _PlayerPageState extends State<PlayerPage> {
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
-                            _showBrowser ? 'YouTube · เล่นภายใน WiangKaew Media Player' : _title,
+                            _showBrowser
+                                ? (_youtubeCurrentVideoId == null
+                                    ? 'YouTube · เลือกวิดีโอจากผลการค้นหา'
+                                    : 'YouTube · ${_youtubeCurrentTitle ?? _youtubeCurrentVideoId} · $_youtubePlaybackStatus')
+                                : _title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(fontSize: 16),
@@ -791,7 +1256,7 @@ class _PlayerPageState extends State<PlayerPage> {
                             max: 100,
                             divisions: 100,
                             value: _volume,
-                            onChanged: _showBrowser ? null : _setPlayerVolume,
+                            onChanged: _setPlayerVolume,
                           ),
                         ),
                         SizedBox(

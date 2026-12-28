@@ -1392,16 +1392,17 @@ document.head.appendChild(api);
                                             ? const Center(child: CircularProgressIndicator())
                                             : Webview(_webviewController),
                                       ),
-                                      if (_youtubeShowingPlayer)
-                                        Positioned(
-                                          top: 8,
-                                          right: 8,
-                                          child: IconButton.filled(
-                                            tooltip: 'ขยาย YouTube เต็มหน้าจอ',
-                                            onPressed: () => setState(() => _youtubeFullscreen = true),
-                                            icon: const Icon(Icons.fullscreen),
-                                          ),
+                                      // Keep the app-level fullscreen control available
+                                      // for both normal YouTube browsing and API playback.
+                                      Positioned(
+                                        top: 8,
+                                        right: 8,
+                                        child: IconButton.filled(
+                                          tooltip: 'ขยาย YouTube เต็มหน้าจอ',
+                                          onPressed: () => setState(() => _youtubeFullscreen = true),
+                                          icon: const Icon(Icons.fullscreen),
                                         ),
+                                      ),
                                     ],
                                   ))
                             : _isVideo && _currentPath != null

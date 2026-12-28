@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:webview_windows/webview_windows.dart';
 import 'package:file_picker/file_picker.dart';
@@ -71,6 +72,10 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _busy = false;
   bool _fullscreen = false;
   bool _handlingCompletion = false;
+  bool _shuffleEnabled = false;
+  bool _vocalReductionEnabled = false;
+  int _repeatMode = 0; // 0: off, 1: repeat one, 2: repeat all
+  double _playbackRate = 1.0;
   bool _eqEnabled = true;
   double _volume = 80.0;
   String _selectedPreset = 'Flat';
@@ -840,6 +845,10 @@ document.head.appendChild(api);
       final ext = path.split('.').last.toLowerCase();
       final video = {'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi'}.contains(ext);
       await _player.open(Media(path), play: true);
+      if (_eqEnabled || _vocalReductionEnabled) {
+        await _applyAudioFilters();
+      }
+      await _player.setRate(_playbackRate);
       if (!mounted) return;
       setState(() {
         _currentPath = path;
@@ -856,9 +865,25 @@ document.head.appendChild(api);
 
   Future<void> _playNext({bool automatic = false}) async {
     if (_playlist.isEmpty) return;
+
+    if (automatic && _repeatMode == 1) {
+      await _player.seek(Duration.zero);
+      await _player.play();
+      return;
+    }
+
+    if (_shuffleEnabled && _playlist.length > 1) {
+      final choices = List<int>.generate(_playlist.length, (i) => i)
+        ..remove(_currentIndex);
+      await _playIndex(choices[Random().nextInt(choices.length)]);
+      return;
+    }
+
     final next = _currentIndex + 1;
     if (next < _playlist.length) {
       await _playIndex(next);
+    } else if (_repeatMode == 2) {
+      await _playIndex(0);
     } else if (!automatic) {
       _message('ถึงไฟล์สุดท้ายของ Playlist แล้ว');
     }
@@ -866,11 +891,47 @@ document.head.appendChild(api);
 
   Future<void> _playPrevious() async {
     if (_playlist.isEmpty) return;
-    if (_currentIndex > 0) {
+    if (_shuffleEnabled && _playlist.length > 1) {
+      final choices = List<int>.generate(_playlist.length, (i) => i)
+        ..remove(_currentIndex);
+      await _playIndex(choices[Random().nextInt(choices.length)]);
+    } else if (_currentIndex > 0) {
       await _playIndex(_currentIndex - 1);
     } else {
       await _player.seek(Duration.zero);
       await _player.play();
+    }
+  }
+
+  Future<void> _setPlaybackRate(double rate) async {
+    try {
+      await _player.setRate(rate);
+      if (mounted) setState(() => _playbackRate = rate);
+    } catch (e) {
+      _message('ปรับความเร็วการเล่นไม่สำเร็จ: $e');
+    }
+  }
+
+  Future<void> _toggleVocalReduction() async {
+    final next = !_vocalReductionEnabled;
+    try {
+      final platform = _player.platform;
+      if (platform is! NativePlayer) {
+        _message('ระบบตัดเสียงร้องใช้ได้กับไฟล์ MP3/MP4 ภายใน Player เท่านั้น');
+        return;
+      }
+      if (mounted) setState(() => _vocalReductionEnabled = next);
+      final applied = await _applyAudioFilters();
+      if (!applied) {
+        if (mounted) setState(() => _vocalReductionEnabled = !next);
+        return;
+      }
+      _message(next
+          ? 'เปิดลดเสียงร้องแล้ว (อาจลดเสียงเครื่องดนตรีที่อยู่กลางสเตอริโอด้วย)'
+          : 'ปิดลดเสียงร้องแล้ว');
+    } catch (e) {
+      if (mounted) setState(() => _vocalReductionEnabled = !next);
+      _message('เปิดระบบลดเสียงร้องไม่สำเร็จ: $e');
     }
   }
 
@@ -930,31 +991,43 @@ document.head.appendChild(api);
   }
 
   Future<void> _applyEqualizer() async {
+    await _applyAudioFilters();
+  }
+
+  // Keep EQ and vocal reduction in one mpv filter chain so switching either
+  // feature never accidentally disables the other one.
+  Future<bool> _applyAudioFilters() async {
+    final platform = _player.platform;
+    if (platform is! NativePlayer) {
+      _message('ไม่สามารถปรับ Audio Filter บนระบบเล่นเสียงนี้ได้');
+      return false;
+    }
+
     try {
-      final platform = _player.platform;
-      if (platform is! NativePlayer) {
-        _message('ไม่สามารถเปิด Equalizer บนระบบเล่นเสียงนี้ได้');
-        return;
-      }
-
-      if (!_eqEnabled) {
-        await platform.setProperty('af', '');
-        return;
-      }
-
-      // Apply only bands that differ from zero. This avoids running ten
-      // unnecessary filters when the EQ is flat and reduces CPU overhead.
       final filters = <String>[];
-      for (var i = 0; i < _eqFrequencies.length; i++) {
-        final gain = _eqGains[i].clamp(-12.0, 12.0);
-        if (gain.abs() < 0.05) continue;
+      if (_eqEnabled) {
+        for (var i = 0; i < _eqFrequencies.length; i++) {
+          final gain = _eqGains[i].clamp(-12.0, 12.0);
+          if (gain.abs() < 0.05) continue;
+          filters.add(
+            'equalizer=f=${_eqFrequencies[i]}:width_type=o:width=1:g=${gain.toStringAsFixed(1)}',
+          );
+        }
+      }
+
+      if (_vocalReductionEnabled) {
+        // Center-channel cancellation: vocals mixed equally to L/R are reduced.
+        // This is not AI stem separation and can also reduce centered instruments.
         filters.add(
-          'equalizer=f=${_eqFrequencies[i]}:width_type=o:width=1:g=${gain.toStringAsFixed(1)}',
+          'lavfi=[pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0]',
         );
       }
-      await platform.setProperty('af', filters.isEmpty ? '' : filters.join(','));
+
+      await platform.setProperty('af', filters.join(','));
+      return true;
     } catch (e) {
-      _message('ตั้งค่า Equalizer ไม่สำเร็จ: $e');
+      _message('ตั้งค่า Audio Filter ไม่สำเร็จ: $e');
+      return false;
     }
   }
 
@@ -1306,7 +1379,7 @@ document.head.appendChild(api);
                       children: [
                         IconButton(
                           tooltip: 'ก่อนหน้า',
-                          onPressed: _currentIndex > 0 ? _playPrevious : null,
+                          onPressed: _currentIndex >= 0 && _playlist.length > 1 ? _playPrevious : null,
                           icon: const Icon(Icons.skip_previous),
                         ),
                         IconButton.filledTonal(
@@ -1324,10 +1397,10 @@ document.head.appendChild(api);
                         ),
                         IconButton(
                           tooltip: 'ถัดไป',
-                          onPressed:
-                              _currentIndex >= 0 && _currentIndex < _playlist.length - 1
-                                  ? _playNext
-                                  : null,
+                          onPressed: _currentIndex >= 0 &&
+                                  (_playlist.length > 1 || _repeatMode == 2)
+                              ? _playNext
+                              : null,
                           icon: const Icon(Icons.skip_next),
                         ),
                         IconButton(
@@ -1341,6 +1414,82 @@ document.head.appendChild(api);
                               ? null
                               : () => setState(() => _fullscreen = true),
                           icon: const Icon(Icons.fullscreen),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 0,
+                      children: [
+                        Tooltip(
+                          message: _repeatMode == 0
+                              ? 'เล่นซ้ำ: ปิด'
+                              : _repeatMode == 1
+                                  ? 'เล่นซ้ำเพลงนี้'
+                                  : 'เล่นซ้ำ Playlist',
+                          child: IconButton(
+                            onPressed: () => setState(
+                              () => _repeatMode = (_repeatMode + 1) % 3,
+                            ),
+                            color: _repeatMode == 0
+                                ? Colors.white70
+                                : const Color(0xFF16B8A6),
+                            icon: Icon(
+                              _repeatMode == 1 ? Icons.repeat_one : Icons.repeat,
+                            ),
+                          ),
+                        ),
+                        Tooltip(
+                          message: 'สุ่มเพลง',
+                          child: IconButton(
+                            onPressed: () => setState(
+                              () => _shuffleEnabled = !_shuffleEnabled,
+                            ),
+                            color: _shuffleEnabled
+                                ? const Color(0xFF16B8A6)
+                                : Colors.white70,
+                            icon: const Icon(Icons.shuffle),
+                          ),
+                        ),
+                        PopupMenuButton<double>(
+                          tooltip: 'ความเร็วการเล่น',
+                          initialValue: _playbackRate,
+                          onSelected: _setPlaybackRate,
+                          itemBuilder: (context) => [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+                              .map((rate) => PopupMenuItem<double>(
+                                    value: rate,
+                                    child: Text(rate == 1.0
+                                        ? '1.0×  ปกติ'
+                                        : '${rate.toStringAsFixed(2).replaceAll(RegExp(r'0+$'), '').replaceAll(RegExp(r'\.$'), '')}×'),
+                                  ))
+                              .toList(),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.speed, size: 18),
+                                const SizedBox(width: 6),
+                                Text('${_playbackRate.toStringAsFixed(2).replaceAll(RegExp(r'0+$'), '').replaceAll(RegExp(r'\.$'), '')}×'),
+                              ],
+                            ),
+                          ),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _currentPath == null || _showBrowser
+                              ? null
+                              : _toggleVocalReduction,
+                          icon: Icon(
+                            Icons.mic_off,
+                            size: 18,
+                            color: _vocalReductionEnabled
+                                ? const Color(0xFF16B8A6)
+                                : null,
+                          ),
+                          label: Text(_vocalReductionEnabled ? 'ลดเสียงร้อง: เปิด' : 'ลดเสียงร้อง'),
                         ),
                       ],
                     ),

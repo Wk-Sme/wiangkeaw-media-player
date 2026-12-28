@@ -844,11 +844,18 @@ document.head.appendChild(api);
     try {
       final ext = path.split('.').last.toLowerCase();
       final video = {'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi'}.contains(ext);
-      await _player.open(Media(path), play: true);
+      // Load the new media paused, configure filters while playback is not
+      // running, then start. Changing mpv's audio-filter chain during active
+      // playback can interrupt the audio output on some Windows systems.
+      await _player.open(Media(path), play: false);
       if (_eqEnabled || _vocalReductionEnabled) {
-        await _applyAudioFilters();
+        final applied = await _applyAudioFilters();
+        if (!applied) {
+          throw StateError('ตั้งค่า Audio Filter ไม่สำเร็จ');
+        }
       }
       await _player.setRate(_playbackRate);
+      await _player.play();
       if (!mounted) return;
       setState(() {
         _currentPath = path;
@@ -914,24 +921,24 @@ document.head.appendChild(api);
 
   Future<void> _toggleVocalReduction() async {
     final next = !_vocalReductionEnabled;
-    try {
-      final platform = _player.platform;
-      if (platform is! NativePlayer) {
-        _message('ระบบตัดเสียงร้องใช้ได้กับไฟล์ MP3/MP4 ภายใน Player เท่านั้น');
-        return;
-      }
-      if (mounted) setState(() => _vocalReductionEnabled = next);
-      final applied = await _applyAudioFilters();
-      if (!applied) {
-        if (mounted) setState(() => _vocalReductionEnabled = !next);
-        return;
-      }
+    final platform = _player.platform;
+    if (platform is! NativePlayer) {
+      _message('ระบบลดเสียงร้องใช้ได้กับไฟล์ MP3/MP4 ภายใน Player เท่านั้น');
+      return;
+    }
+
+    // Do not replace mpv's audio-filter chain while a track is playing.
+    // The selected state is applied safely when the next file is opened.
+    if (mounted) setState(() => _vocalReductionEnabled = next);
+
+    if (_currentPath != null) {
       _message(next
-          ? 'เปิดลดเสียงร้องแล้ว (อาจลดเสียงเครื่องดนตรีที่อยู่กลางสเตอริโอด้วย)'
-          : 'ปิดลดเสียงร้องแล้ว');
-    } catch (e) {
-      if (mounted) setState(() => _vocalReductionEnabled = !next);
-      _message('เปิดระบบลดเสียงร้องไม่สำเร็จ: $e');
+          ? 'เปิดโหมดลดเสียงร้องแล้ว จะเริ่มมีผลเมื่อเปิดไฟล์ถัดไป เพื่อไม่ให้เพลงปัจจุบันหยุด'
+          : 'ปิดโหมดลดเสียงร้องแล้ว จะเริ่มมีผลเมื่อเปิดไฟล์ถัดไป เพื่อไม่ให้เพลงปัจจุบันหยุด');
+    } else {
+      _message(next
+          ? 'เปิดโหมดลดเสียงร้องแล้ว จะใช้กับไฟล์ที่เปิดครั้งถัดไป'
+          : 'ปิดโหมดลดเสียงร้องแล้ว');
     }
   }
 

@@ -1003,6 +1003,11 @@ document.head.appendChild(api);
       return false;
     }
 
+    // mpv may briefly stop/reconfigure its audio output when the filter chain
+    // changes. Preserve the current playback state and position, then resume.
+    final wasPlaying = _player.state.playing;
+    final previousPosition = _player.state.position;
+
     try {
       final filters = <String>[];
       if (_eqEnabled) {
@@ -1016,16 +1021,29 @@ document.head.appendChild(api);
       }
 
       if (_vocalReductionEnabled) {
-        // Center-channel cancellation: vocals mixed equally to L/R are reduced.
-        // This is not AI stem separation and can also reduce centered instruments.
+        // Moderate center reduction. This is not AI stem separation.
         filters.add(
           'lavfi=[pan=stereo|c0=0.75*c0-0.25*c1|c1=0.75*c1-0.25*c0]',
         );
       }
 
       await platform.setProperty('af', filters.join(','));
+
+      if (wasPlaying) {
+        await _player.seek(previousPosition);
+        await _player.play();
+      }
       return true;
     } catch (e) {
+      // Do not leave a track paused if the filter change fails.
+      if (wasPlaying) {
+        try {
+          await _player.seek(previousPosition);
+          await _player.play();
+        } catch (_) {
+          // Preserve the original filter error for the user.
+        }
+      }
       _message('ตั้งค่า Audio Filter ไม่สำเร็จ: $e');
       return false;
     }

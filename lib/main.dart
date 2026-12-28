@@ -74,6 +74,7 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _isVideo = false;
   bool _busy = false;
   bool _fullscreen = false;
+  bool _youtubeFullscreen = false;
   bool _handlingCompletion = false;
   bool _shuffleEnabled = false;
   int _repeatMode = 0; // 0: off, 1: repeat one, 2: repeat all
@@ -1295,7 +1296,7 @@ document.head.appendChild(api);
   @override
   Widget build(BuildContext context) => Scaffold(
         backgroundColor: const Color(0xFF10151D),
-        appBar: _fullscreen
+        appBar: (_fullscreen || _youtubeFullscreen)
             ? null
             : AppBar(
                 title: const Text('WiangKaew Media Player'),
@@ -1323,33 +1324,54 @@ document.head.appendChild(api);
                   const SizedBox(width: 12),
                 ],
               ),
-        body: _fullscreen
+        body: _youtubeFullscreen
             ? Stack(
                 fit: StackFit.expand,
                 children: [
                   Container(
                     color: Colors.black,
-                    child: Video(
-                      controller: _videoController,
-                      fit: BoxFit.contain,
-                    ),
+                    child: _webviewInitialized
+                        ? Webview(_webviewController)
+                        : const Center(child: CircularProgressIndicator()),
                   ),
                   Positioned(
                     top: 12,
                     right: 12,
                     child: IconButton.filled(
-                      tooltip: 'ออกจากเต็มหน้าจอ',
-                      onPressed: () => setState(() => _fullscreen = false),
+                      tooltip: 'ออกจากเต็มหน้าจอ YouTube',
+                      onPressed: () => setState(() => _youtubeFullscreen = false),
                       icon: const Icon(Icons.fullscreen_exit),
                     ),
                   ),
                 ],
               )
-            : Padding(
+            : _fullscreen
+                ? Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Container(
+                        color: Colors.black,
+                        child: Video(
+                          controller: _videoController,
+                          fit: BoxFit.contain,
+                        ),
+                      ),
+                      Positioned(
+                        top: 12,
+                        right: 12,
+                        child: IconButton.filled(
+                          tooltip: 'ออกจากเต็มหน้าจอ',
+                          onPressed: () => setState(() => _fullscreen = false),
+                          icon: const Icon(Icons.fullscreen_exit),
+                        ),
+                      ),
+                    ],
+                  )
+                : Padding(
                 padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
                 child: Column(
                   children: [
-                    if (_showBrowser) _buildYouTubeSearchBar(),
+                    if (_showBrowser && !_youtubeFullscreen) _buildYouTubeSearchBar(),
                     Expanded(
                       flex: 5,
                       child: Container(
@@ -1363,9 +1385,25 @@ document.head.appendChild(api);
                         child: _showBrowser
                             ? (_youtubeMode == 1 && !_youtubeShowingPlayer
                                 ? _buildYouTubeResults()
-                                : (!_webviewInitialized
-                                    ? const Center(child: CircularProgressIndicator())
-                                    : Webview(_webviewController)))
+                                : Stack(
+                                    children: [
+                                      Positioned.fill(
+                                        child: !_webviewInitialized
+                                            ? const Center(child: CircularProgressIndicator())
+                                            : Webview(_webviewController),
+                                      ),
+                                      if (_youtubeShowingPlayer)
+                                        Positioned(
+                                          top: 8,
+                                          right: 8,
+                                          child: IconButton.filled(
+                                            tooltip: 'ขยาย YouTube เต็มหน้าจอ',
+                                            onPressed: () => setState(() => _youtubeFullscreen = true),
+                                            icon: const Icon(Icons.fullscreen),
+                                          ),
+                                        ),
+                                    ],
+                                  ))
                             : _isVideo && _currentPath != null
                             ? Video(
                                 controller: _videoController,

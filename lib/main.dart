@@ -840,50 +840,41 @@ document.head.appendChild(api);
   }
 
   Future<void> _openFile(String path) async {
+    if (!mounted) return;
     setState(() => _busy = true);
+
     try {
       final ext = path.split('.').last.toLowerCase();
       final video = {'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi'}.contains(ext);
-      // Stop the previous item before changing the filter chain.
+
+      // เปลี่ยนไฟล์ก่อน แล้วจึงตั้ง Audio Filter กับสื่อไฟล์ใหม่
+      // ป้องกัน mpv ปฏิเสธการเพิ่ม lavfi filter ขณะยังไม่มี media
+      // หรือขณะกำลังหยุด/เปลี่ยนไฟล์เดิม
       await _player.stop();
+      await _player.open(Media(path), play: false);
+
       final platform = _player.platform;
       if (platform is NativePlayer) {
-        // Keep the EQ chain separate from vocal reduction. The previous
-        // implementation rebuilt one combined `af` string, which could
-        // replace/reconfigure filters and prevent the next item from starting.
         try {
-          await platform.setProperty('af', _buildAudioFilterString());
+          final filterChain = _buildAudioFilterString();
+          await platform.setProperty('af', filterChain);
         } catch (filterError) {
-          // Filter setup must never block normal playback.
-          _message('ตั้งค่า EQ ไม่สำเร็จ จะเปิดไฟล์โดยไม่ใช้ EQ');
+          // Filter ผิดพลาดต้องไม่ขัดขวางการเล่นเพลงถัดไป
+          debugPrint('Audio filter error: $filterError');
           try {
             await platform.setProperty('af', '');
-          } catch (_) {}
-        }
-        // Manage vocal reduction as its own labeled mpv filter. Remove the
-        // old label first so repeated track changes cannot stack duplicates.
-        try {
-          await platform.command(['af', 'remove', '@wk_vocal']);
-        } catch (_) {
-          // It is normal for the label not to exist on the first track.
-        }
-        if (_vocalReductionEnabled) {
-          try {
-            await platform.command([
-              'af',
-              'add',
-              '@wk_vocal:lavfi=[pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0]',
-            ]);
-          } catch (filterError) {
-            _message('ตั้งค่าลดเสียงร้องไม่สำเร็จ จะเล่นเพลงตามปกติ');
+          } catch (resetError) {
+            debugPrint('Audio filter reset error: $resetError');
           }
+          _message('ตั้งค่าตัวกรองเสียงไม่สำเร็จ จะเล่นเพลงนี้ตามปกติ');
         }
       } else if (_eqEnabled || _vocalReductionEnabled) {
         _message('อุปกรณ์เล่นนี้ไม่รองรับตัวกรองเสียง จะเล่นเพลงตามปกติ');
       }
-      await _player.open(Media(path), play: false);
+
       await _player.setRate(_playbackRate);
       await _player.play();
+
       if (!mounted) return;
       setState(() {
         _currentPath = path;
@@ -892,6 +883,7 @@ document.head.appendChild(api);
         _fullscreen = false;
       });
     } catch (e) {
+      debugPrint('Open media error: $e');
       _message('เปิดไฟล์ไม่สำเร็จ: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -1016,9 +1008,12 @@ document.head.appendChild(api);
     await _applyAudioFilters();
   }
 
-  // Build one combined mpv filter chain for EQ and vocal reduction.
+  // สร้าง Audio Filter เพียงชุดเดียวสำหรับ EQ และลดเสียงร้อง
+  // pan จะหักสัญญาณเสียงกลางที่เหมือนกันในช่องซ้าย/ขวา
+  // ซึ่งมักเป็นตำแหน่งเสียงร้องหลักของเพลง Stereo
   String _buildAudioFilterString() {
     final filters = <String>[];
+
     if (_eqEnabled) {
       for (var i = 0; i < _eqFrequencies.length; i++) {
         final gain = _eqGains[i].clamp(-12.0, 12.0);
@@ -1028,13 +1023,17 @@ document.head.appendChild(api);
         );
       }
     }
-    // Vocal reduction is managed independently through a labeled mpv filter
-    // in _openFile; do not include it in the EQ property replacement.
+
+    if (_vocalReductionEnabled) {
+      filters.add(
+        'lavfi=[pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0]',
+      );
+    }
+
     return filters.join(',');
   }
 
-  // Apply only the EQ chain. Vocal reduction is managed as a separate
-  // labeled mpv filter so replacing EQ cannot overwrite it.
+  // Apply the complete EQ + vocal-reduction chain together.
   Future<bool> _applyAudioFilters() async {
     final platform = _player.platform;
     if (platform is! NativePlayer) {
@@ -1044,6 +1043,7 @@ document.head.appendChild(api);
 
     // mpv may briefly stop/reconfigure its audio output when the filter chain
     // changes. Preserve the current playback state and position, then resume.
+    // _buildAudioFilterString() always builds both enabled EQ and vocal reduction.
     final wasPlaying = _player.state.playing;
     final previousPosition = _player.state.position;
 

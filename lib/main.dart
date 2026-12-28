@@ -844,20 +844,39 @@ document.head.appendChild(api);
     try {
       final ext = path.split('.').last.toLowerCase();
       final video = {'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi'}.contains(ext);
-      // Stop the previous item first. Apply mpv's audio-filter chain while
-      // no item is playing, BEFORE opening the next item. Applying `af` after
-      // open can leave some Windows audio outputs paused during reconfigure.
+      // Stop the previous item before changing the filter chain.
       await _player.stop();
       final platform = _player.platform;
       if (platform is NativePlayer) {
+        // Keep the EQ chain separate from vocal reduction. The previous
+        // implementation rebuilt one combined `af` string, which could
+        // replace/reconfigure filters and prevent the next item from starting.
         try {
           await platform.setProperty('af', _buildAudioFilterString());
         } catch (filterError) {
-          // A filter error must never block opening/playing the selected file.
+          // Filter setup must never block normal playback.
+          _message('ตั้งค่า EQ ไม่สำเร็จ จะเปิดไฟล์โดยไม่ใช้ EQ');
           try {
             await platform.setProperty('af', '');
           } catch (_) {}
-          _message('ตั้งค่าลดเสียงร้อง/EQ ไม่สำเร็จ จะเล่นเพลงโดยไม่ใช้ตัวกรอง');
+        }
+        // Manage vocal reduction as its own labeled mpv filter. Remove the
+        // old label first so repeated track changes cannot stack duplicates.
+        try {
+          await platform.command(['af', 'remove', '@wk_vocal']);
+        } catch (_) {
+          // It is normal for the label not to exist on the first track.
+        }
+        if (_vocalReductionEnabled) {
+          try {
+            await platform.command([
+              'af',
+              'add',
+              '@wk_vocal:lavfi=[pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0]',
+            ]);
+          } catch (filterError) {
+            _message('ตั้งค่าลดเสียงร้องไม่สำเร็จ จะเล่นเพลงตามปกติ');
+          }
         }
       } else if (_eqEnabled || _vocalReductionEnabled) {
         _message('อุปกรณ์เล่นนี้ไม่รองรับตัวกรองเสียง จะเล่นเพลงตามปกติ');
@@ -1009,16 +1028,13 @@ document.head.appendChild(api);
         );
       }
     }
-    if (_vocalReductionEnabled) {
-      filters.add(
-        'lavfi=[pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0]',
-      );
-    }
+    // Vocal reduction is managed independently through a labeled mpv filter
+    // in _openFile; do not include it in the EQ property replacement.
     return filters.join(',');
   }
 
-  // Keep EQ and vocal reduction in one mpv filter chain so switching either
-  // feature never accidentally disables the other one.
+  // Apply only the EQ chain. Vocal reduction is managed as a separate
+  // labeled mpv filter so replacing EQ cannot overwrite it.
   Future<bool> _applyAudioFilters() async {
     final platform = _player.platform;
     if (platform is! NativePlayer) {

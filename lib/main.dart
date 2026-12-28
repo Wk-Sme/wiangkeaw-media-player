@@ -65,6 +65,9 @@ class _PlayerPageState extends State<PlayerPage> {
   String? _youtubeCurrentTitle;
 
   final List<String> _playlist = [];
+  final Map<String, List<String>> _savedPlaylists = {};
+  String _activePlaylistName = 'Playlist 1';
+  bool _playlistsLoaded = false;
   int _currentIndex = -1;
   String _title = 'ยังไม่ได้เลือกไฟล์';
   String? _currentPath;
@@ -95,6 +98,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _videoController = VideoController(_player);
     _webviewController = WebviewController();
     _browserAddressController.text = 'https://www.youtube.com';
+    unawaited(_loadSavedPlaylists());
     unawaited(_loadSavedYouTubeApiKey());
     unawaited(_initializeWebView());
     _completedSubscription = _player.stream.completed.listen((completed) {
@@ -801,6 +805,113 @@ document.head.appendChild(api);
     await _setYouTubeWebViewVolume(nextVolume);
   }
 
+  static const String _savedPlaylistsKey = 'wk_saved_audio_video_playlists_v1';
+  static const String _activePlaylistKey = 'wk_active_audio_video_playlist_v1';
+
+  Future<void> _loadSavedPlaylists() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_savedPlaylistsKey);
+      final loaded = <String, List<String>>{};
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          for (final entry in decoded.entries) {
+            if (entry.key is String && entry.value is List) {
+              loaded[entry.key as String] = (entry.value as List)
+                  .whereType<String>()
+                  .where((path) => path.isNotEmpty)
+                  .toList();
+            }
+          }
+        }
+      }
+
+      final savedActive = prefs.getString(_activePlaylistKey);
+      final active = savedActive != null && loaded.containsKey(savedActive)
+          ? savedActive
+          : (loaded.keys.isNotEmpty ? loaded.keys.first : 'Playlist 1');
+      loaded.putIfAbsent(active, () => <String>[]);
+
+      if (!mounted) return;
+      setState(() {
+        _savedPlaylists
+          ..clear()
+          ..addAll(loaded);
+        _activePlaylistName = active;
+        _playlist
+          ..clear()
+          ..addAll(loaded[active] ?? const <String>[]);
+        _currentIndex = -1;
+        _currentPath = null;
+        _title = 'ยังไม่ได้เลือกไฟล์';
+        _isVideo = false;
+        _playlistsLoaded = true;
+      });
+      await _savePlaylists();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _playlistsLoaded = true);
+        _message('โหลด Playlist ที่บันทึกไว้ไม่สำเร็จ: $e');
+      }
+    }
+  }
+
+  Future<void> _savePlaylists() async {
+    if (!_playlistsLoaded) return;
+    _savedPlaylists[_activePlaylistName] = List<String>.from(_playlist);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_savedPlaylistsKey, jsonEncode(_savedPlaylists));
+      await prefs.setString(_activePlaylistKey, _activePlaylistName);
+    } catch (e) {
+      _message('บันทึก Playlist ไม่สำเร็จ: $e');
+    }
+  }
+
+  Future<void> _switchPlaylist(String name) async {
+    if (name == _activePlaylistName || !_savedPlaylists.containsKey(name)) return;
+    await _player.stop();
+    final files = List<String>.from(_savedPlaylists[name] ?? const <String>[]);
+    if (!mounted) return;
+    setState(() {
+      _savedPlaylists[_activePlaylistName] = List<String>.from(_playlist);
+      _activePlaylistName = name;
+      _playlist
+        ..clear()
+        ..addAll(files);
+      _currentIndex = -1;
+      _currentPath = null;
+      _title = 'ยังไม่ได้เลือกไฟล์';
+      _isVideo = false;
+      _fullscreen = false;
+    });
+    await _savePlaylists();
+  }
+
+  Future<void> _createPlaylist() async {
+    var number = 1;
+    while (_savedPlaylists.containsKey('Playlist $number')) {
+      number++;
+    }
+    final name = 'Playlist $number';
+    _savedPlaylists[_activePlaylistName] = List<String>.from(_playlist);
+    _savedPlaylists[name] = <String>[];
+    await _player.stop();
+    if (!mounted) return;
+    setState(() {
+      _activePlaylistName = name;
+      _playlist.clear();
+      _currentIndex = -1;
+      _currentPath = null;
+      _title = 'ยังไม่ได้เลือกไฟล์';
+      _isVideo = false;
+      _fullscreen = false;
+    });
+    await _savePlaylists();
+    _message('สร้าง $name แล้ว');
+  }
+
   Future<void> _chooseFiles() async {
     final result = await FilePicker.platform.pickFiles(
       allowMultiple: true,
@@ -823,7 +934,9 @@ document.head.appendChild(api);
     final firstNewIndex = _playlist.length;
     setState(() {
       _playlist.addAll(paths);
+      _savedPlaylists[_activePlaylistName] = List<String>.from(_playlist);
     });
+    await _savePlaylists();
 
     if (_currentPath == null) {
       await _playIndex(firstNewIndex);
@@ -936,7 +1049,9 @@ document.head.appendChild(api);
       } else if (wasCurrent) {
         _currentIndex = -1;
       }
+      _savedPlaylists[_activePlaylistName] = List<String>.from(_playlist);
     });
+    await _savePlaylists();
 
     if (wasCurrent) {
       if (_playlist.isNotEmpty) {
@@ -964,7 +1079,9 @@ document.head.appendChild(api);
       _title = 'ยังไม่ได้เลือกไฟล์';
       _isVideo = false;
       _fullscreen = false;
+      _savedPlaylists[_activePlaylistName] = <String>[];
     });
+    await _savePlaylists();
     await _player.stop();
   }
 
@@ -1184,7 +1301,7 @@ document.head.appendChild(api);
                 title: const Text('WiangKaew Media Player'),
                 actions: [
                   TextButton.icon(
-                    onPressed: _busy ? null : _chooseFiles,
+                    onPressed: _busy || !_playlistsLoaded ? null : _chooseFiles,
                     icon: const Icon(Icons.playlist_add),
                     label: const Text('เพิ่มหลายไฟล์'),
                   ),
@@ -1505,17 +1622,42 @@ document.head.appendChild(api);
                                   const Icon(Icons.queue_music,
                                       color: Color(0xFF16B8A6)),
                                   const SizedBox(width: 8),
-                                  const Expanded(
-                                    child: Text(
-                                      'PLAYLIST',
-                                      style: TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                        letterSpacing: 1.2,
-                                      ),
+                                  PopupMenuButton<String>(
+                                    tooltip: 'เลือก Playlist',
+                                    onSelected: _switchPlaylist,
+                                    itemBuilder: (context) => _savedPlaylists.keys
+                                        .map((name) => PopupMenuItem<String>(
+                                              value: name,
+                                              child: Row(
+                                                children: [
+                                                  if (name == _activePlaylistName)
+                                                    const Icon(Icons.check, size: 18, color: Color(0xFF16B8A6)),
+                                                  if (name == _activePlaylistName)
+                                                    const SizedBox(width: 8),
+                                                  Text('$name (${(_savedPlaylists[name] ?? const <String>[]).length})'),
+                                                ],
+                                              ),
+                                            ))
+                                        .toList(),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          _activePlaylistName,
+                                          style: const TextStyle(fontWeight: FontWeight.bold),
+                                        ),
+                                        const Icon(Icons.arrow_drop_down),
+                                      ],
                                     ),
                                   ),
+                                  const Spacer(),
                                   Text('${_playlist.length} ไฟล์',
                                       style: const TextStyle(color: Colors.white60)),
+                                  IconButton(
+                                    tooltip: 'สร้าง Playlist ใหม่',
+                                    onPressed: !_playlistsLoaded ? null : _createPlaylist,
+                                    icon: const Icon(Icons.playlist_add),
+                                  ),
                                   IconButton(
                                     tooltip: 'ล้าง Playlist',
                                     onPressed:
@@ -1524,7 +1666,7 @@ document.head.appendChild(api);
                                   ),
                                   IconButton(
                                     tooltip: 'เพิ่มไฟล์',
-                                    onPressed: _busy ? null : _chooseFiles,
+                                    onPressed: _busy || !_playlistsLoaded ? null : _chooseFiles,
                                     icon: const Icon(Icons.add),
                                   ),
                                 ],

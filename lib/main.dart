@@ -848,10 +848,13 @@ document.head.appendChild(api);
       // running, then start. Changing mpv's audio-filter chain during active
       // playback can interrupt the audio output on some Windows systems.
       await _player.open(Media(path), play: false);
-      if (_eqEnabled || _vocalReductionEnabled) {
+      // Apply EQ only. Vocal reduction is temporarily bypassed because
+      // changing mpv's filter chain during track transitions can interrupt
+      // playback on some Windows audio outputs.
+      if (_eqEnabled) {
         final applied = await _applyAudioFilters();
         if (!applied) {
-          throw StateError('ตั้งค่า Audio Filter ไม่สำเร็จ');
+          throw StateError('ตั้งค่า Equalizer ไม่สำเร็จ');
         }
       }
       await _player.setRate(_playbackRate);
@@ -920,26 +923,12 @@ document.head.appendChild(api);
   }
 
   Future<void> _toggleVocalReduction() async {
-    final next = !_vocalReductionEnabled;
-    final platform = _player.platform;
-    if (platform is! NativePlayer) {
-      _message('ระบบลดเสียงร้องใช้ได้กับไฟล์ MP3/MP4 ภายใน Player เท่านั้น');
-      return;
+    // Keep playback stable: the current mpv/FFmpeg vocal filter chain is not
+    // reliable on this Windows build and can interrupt the next track.
+    if (mounted) {
+      setState(() => _vocalReductionEnabled = false);
     }
-
-    // Do not replace mpv's audio-filter chain while a track is playing.
-    // The selected state is applied safely when the next file is opened.
-    if (mounted) setState(() => _vocalReductionEnabled = next);
-
-    if (_currentPath != null) {
-      _message(next
-          ? 'เปิดโหมดลดเสียงร้องแล้ว จะเริ่มมีผลเมื่อเปิดไฟล์ถัดไป เพื่อไม่ให้เพลงปัจจุบันหยุด'
-          : 'ปิดโหมดลดเสียงร้องแล้ว จะเริ่มมีผลเมื่อเปิดไฟล์ถัดไป เพื่อไม่ให้เพลงปัจจุบันหยุด');
-    } else {
-      _message(next
-          ? 'เปิดโหมดลดเสียงร้องแล้ว จะใช้กับไฟล์ที่เปิดครั้งถัดไป'
-          : 'ปิดโหมดลดเสียงร้องแล้ว');
-    }
+    _message('พักระบบลดเสียงร้องชั่วคราว เพื่อป้องกันเพลงหยุดตอนเปลี่ยนไฟล์');
   }
 
   Future<void> _removeFromPlaylist(int index) async {
@@ -1025,13 +1014,6 @@ document.head.appendChild(api);
             'equalizer=f=${_eqFrequencies[i]}:width_type=o:width=1:g=${gain.toStringAsFixed(1)}',
           );
         }
-      }
-
-      if (_vocalReductionEnabled) {
-        // Moderate center reduction. This is not AI stem separation.
-        filters.add(
-          'lavfi=[pan=stereo|c0=0.75*c0-0.25*c1|c1=0.75*c1-0.25*c0]',
-        );
       }
 
       await platform.setProperty('af', filters.join(','));

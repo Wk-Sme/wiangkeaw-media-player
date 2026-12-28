@@ -848,13 +848,22 @@ document.head.appendChild(api);
       // running, then start. Changing mpv's audio-filter chain during active
       // playback can interrupt the audio output on some Windows systems.
       await _player.open(Media(path), play: false);
-      // Apply EQ only. Vocal reduction is temporarily bypassed because
-      // changing mpv's filter chain during track transitions can interrupt
-      // playback on some Windows audio outputs.
-      if (_eqEnabled) {
+      // Configure the complete filter chain while the new file is paused.
+      // Never change mpv's audio-filter chain while a track is already playing.
+      if (_eqEnabled || _vocalReductionEnabled) {
         final applied = await _applyAudioFilters();
         if (!applied) {
-          throw StateError('ตั้งค่า Equalizer ไม่สำเร็จ');
+          // A filter failure must not prevent the selected song from playing.
+          // Clear the failed chain and continue with normal audio.
+          final platform = _player.platform;
+          if (platform is NativePlayer) {
+            try {
+              await platform.setProperty('af', '');
+            } catch (_) {}
+          }
+          if (_eqEnabled || _vocalReductionEnabled) {
+            _message('ใช้ตัวกรองเสียงไม่ได้ เพลงจะเล่นต่อโดยไม่ใช้ตัวกรอง');
+          }
         }
       }
       await _player.setRate(_playbackRate);
@@ -923,12 +932,13 @@ document.head.appendChild(api);
   }
 
   Future<void> _toggleVocalReduction() async {
-    // Keep playback stable: the current mpv/FFmpeg vocal filter chain is not
-    // reliable on this Windows build and can interrupt the next track.
-    if (mounted) {
-      setState(() => _vocalReductionEnabled = false);
-    }
-    _message('พักระบบลดเสียงร้องชั่วคราว เพื่อป้องกันเพลงหยุดตอนเปลี่ยนไฟล์');
+    // Defer filter changes until the next file is opened. This avoids
+    // reconfiguring mpv's audio output while the current track is playing.
+    final next = !_vocalReductionEnabled;
+    if (mounted) setState(() => _vocalReductionEnabled = next);
+    _message(next
+        ? 'เปิดลดเสียงร้องแล้ว จะเริ่มใช้กับเพลงถัดไป'
+        : 'ปิดลดเสียงร้องแล้ว จะมีผลกับเพลงถัดไป');
   }
 
   Future<void> _removeFromPlaylist(int index) async {
@@ -1014,6 +1024,15 @@ document.head.appendChild(api);
             'equalizer=f=${_eqFrequencies[i]}:width_type=o:width=1:g=${gain.toStringAsFixed(1)}',
           );
         }
+      }
+
+      if (_vocalReductionEnabled) {
+        // Center-channel reduction: attenuates audio shared by left/right
+        // channels (commonly centered vocals). It is applied only while the
+        // newly opened file is paused, never during an active track.
+        filters.add(
+          'lavfi=[pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0]',
+        );
       }
 
       await platform.setProperty('af', filters.join(','));

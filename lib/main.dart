@@ -1019,7 +1019,7 @@ document.head.appendChild(api);
         // Center-channel cancellation: vocals mixed equally to L/R are reduced.
         // This is not AI stem separation and can also reduce centered instruments.
         filters.add(
-          'lavfi=[pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0]',
+          'lavfi=[pan=stereo|c0=0.75*c0-0.25*c1|c1=0.75*c1-0.25*c0]',
         );
       }
 

@@ -844,28 +844,25 @@ document.head.appendChild(api);
     try {
       final ext = path.split('.').last.toLowerCase();
       final video = {'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi'}.contains(ext);
-      // Load the new media paused, configure filters while playback is not
-      // running, then start. Changing mpv's audio-filter chain during active
-      // playback can interrupt the audio output on some Windows systems.
-      await _player.open(Media(path), play: false);
-      // Configure the complete filter chain while the new file is paused.
-      // Never change mpv's audio-filter chain while a track is already playing.
-      if (_eqEnabled || _vocalReductionEnabled) {
-        final applied = await _applyAudioFilters();
-        if (!applied) {
-          // A filter failure must not prevent the selected song from playing.
-          // Clear the failed chain and continue with normal audio.
-          final platform = _player.platform;
-          if (platform is NativePlayer) {
-            try {
-              await platform.setProperty('af', '');
-            } catch (_) {}
-          }
-          if (_eqEnabled || _vocalReductionEnabled) {
-            _message('ใช้ตัวกรองเสียงไม่ได้ เพลงจะเล่นต่อโดยไม่ใช้ตัวกรอง');
-          }
+      // Stop the previous item first. Apply mpv's audio-filter chain while
+      // no item is playing, BEFORE opening the next item. Applying `af` after
+      // open can leave some Windows audio outputs paused during reconfigure.
+      await _player.stop();
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        try {
+          await platform.setProperty('af', _buildAudioFilterString());
+        } catch (filterError) {
+          // A filter error must never block opening/playing the selected file.
+          try {
+            await platform.setProperty('af', '');
+          } catch (_) {}
+          _message('ตั้งค่าลดเสียงร้อง/EQ ไม่สำเร็จ จะเล่นเพลงโดยไม่ใช้ตัวกรอง');
         }
+      } else if (_eqEnabled || _vocalReductionEnabled) {
+        _message('อุปกรณ์เล่นนี้ไม่รองรับตัวกรองเสียง จะเล่นเพลงตามปกติ');
       }
+      await _player.open(Media(path), play: false);
       await _player.setRate(_playbackRate);
       await _player.play();
       if (!mounted) return;
@@ -1000,6 +997,26 @@ document.head.appendChild(api);
     await _applyAudioFilters();
   }
 
+  // Build one combined mpv filter chain for EQ and vocal reduction.
+  String _buildAudioFilterString() {
+    final filters = <String>[];
+    if (_eqEnabled) {
+      for (var i = 0; i < _eqFrequencies.length; i++) {
+        final gain = _eqGains[i].clamp(-12.0, 12.0);
+        if (gain.abs() < 0.05) continue;
+        filters.add(
+          'equalizer=f=${_eqFrequencies[i]}:width_type=o:width=1:g=${gain.toStringAsFixed(1)}',
+        );
+      }
+    }
+    if (_vocalReductionEnabled) {
+      filters.add(
+        'lavfi=[pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0]',
+      );
+    }
+    return filters.join(',');
+  }
+
   // Keep EQ and vocal reduction in one mpv filter chain so switching either
   // feature never accidentally disables the other one.
   Future<bool> _applyAudioFilters() async {
@@ -1015,27 +1032,7 @@ document.head.appendChild(api);
     final previousPosition = _player.state.position;
 
     try {
-      final filters = <String>[];
-      if (_eqEnabled) {
-        for (var i = 0; i < _eqFrequencies.length; i++) {
-          final gain = _eqGains[i].clamp(-12.0, 12.0);
-          if (gain.abs() < 0.05) continue;
-          filters.add(
-            'equalizer=f=${_eqFrequencies[i]}:width_type=o:width=1:g=${gain.toStringAsFixed(1)}',
-          );
-        }
-      }
-
-      if (_vocalReductionEnabled) {
-        // Center-channel reduction: attenuates audio shared by left/right
-        // channels (commonly centered vocals). It is applied only while the
-        // newly opened file is paused, never during an active track.
-        filters.add(
-          'lavfi=[pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0]',
-        );
-      }
-
-      await platform.setProperty('af', filters.join(','));
+      await platform.setProperty('af', _buildAudioFilterString());
 
       if (wasPlaying) {
         await _player.seek(previousPosition);

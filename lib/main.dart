@@ -63,7 +63,101 @@ class _PlayerPageState extends State<PlayerPage> {
   SoundFontPlayer? _soundFontPlayer;
   MidiPlayer? _midiPlayer;
   StreamSubscription<Duration>? _midiPositionSubscription;
+  StreamSubscription<MidiPlaybackEvent>? _midiEventSubscription;
   String? _soundFontPath;
+
+  // Live activity meters for the MIDI mixer. Each indicator stays lit while
+  // its note is held, with a short 120 ms tail so short drum hits are visible.
+  final Map<String, Set<int>> _midiActiveNotesByIndicator =
+      <String, Set<int>>{};
+  final Map<String, Timer> _midiActivityTimers = <String, Timer>{};
+  StateSetter? _midiMixerDialogRefresh;
+
+  String _midiChannelIndicatorKey(int channel) => 'channel:$channel';
+  String _midiDrumIndicatorKey(String group) => 'drum:$group';
+
+  bool _isMidiIndicatorActive(String key) =>
+      _midiActiveNotesByIndicator[key]?.isNotEmpty ?? false;
+
+  void _refreshMidiMixerIndicators() {
+    if (!mounted) return;
+    setState(() {});
+    _midiMixerDialogRefresh?.call(() {});
+  }
+
+  void _clearMidiMixerActivity() {
+    for (final timer in _midiActivityTimers.values) {
+      timer.cancel();
+    }
+    _midiActivityTimers.clear();
+    _midiActiveNotesByIndicator.clear();
+    _refreshMidiMixerIndicators();
+  }
+
+  void _updateMidiActivityIndicator(
+    String key,
+    int note,
+    bool noteOn,
+  ) {
+    final activeNotes = _midiActiveNotesByIndicator.putIfAbsent(
+      key,
+      () => <int>{},
+    );
+    _midiActivityTimers.remove(key)?.cancel();
+
+    if (noteOn) {
+      activeNotes.add(note);
+      _refreshMidiMixerIndicators();
+      return;
+    }
+
+    activeNotes.remove(note);
+    if (activeNotes.isEmpty) {
+      _midiActivityTimers[key] = Timer(
+        const Duration(milliseconds: 120),
+        () {
+          _midiActivityTimers.remove(key);
+          _midiActiveNotesByIndicator.remove(key);
+          _refreshMidiMixerIndicators();
+        },
+      );
+    } else {
+      _refreshMidiMixerIndicators();
+    }
+  }
+
+  void _handleMidiPlaybackEvent(MidiPlaybackEvent event) {
+    if (event.type == MidiPlaybackEventType.seek ||
+        event.type == MidiPlaybackEventType.stateChange) {
+      _clearMidiMixerActivity();
+      return;
+    }
+
+    final isNoteOn = event.type == MidiPlaybackEventType.noteOn &&
+        event.velocity > 0;
+    final isNoteOff = event.type == MidiPlaybackEventType.noteOff ||
+        (event.type == MidiPlaybackEventType.noteOn && event.velocity == 0);
+    if (!isNoteOn && !isNoteOff) return;
+
+    final channel = event.channel;
+    if (channel < 0 || channel >= 16) return;
+
+    _updateMidiActivityIndicator(
+      _midiChannelIndicatorKey(channel),
+      event.note,
+      isNoteOn,
+    );
+
+    // The seven drum LEDs follow the same GM note groups as the drum mixer.
+    if (channel == 9) {
+      _updateMidiActivityIndicator(
+        _midiDrumIndicatorKey(_drumGroupForNote(event.note)),
+        event.note,
+        isNoteOn,
+      );
+    }
+  }
+
   final List<String> _savedSoundFontPaths = <String>[];
   bool _midiPlaying = false;
   bool _midiCompletionHandled = false;
@@ -1424,6 +1518,9 @@ document.head.appendChild(api);
   Future<void> _stopMidiPlayback() async {
     await _midiPositionSubscription?.cancel();
     _midiPositionSubscription = null;
+    await _midiEventSubscription?.cancel();
+    _midiEventSubscription = null;
+    _clearMidiMixerActivity();
     final midi = _midiPlayer;
     _midiPlayer = null;
     _midiPlaying = false;
@@ -1708,6 +1805,9 @@ document.head.appendChild(api);
     _midiCompletionHandled = false;
     _midiKeyShift = 0;
     await _loadKaraokeSidecars(path, midiPlayer);
+    _midiEventSubscription = midiPlayer.eventStream.listen(
+      _handleMidiPlaybackEvent,
+    );
     _midiPositionSubscription = midiPlayer.positionStream.listen((position) {
       if (!mounted) return;
       _updateKaraokePosition(position, midiPlayer);
@@ -2064,7 +2164,9 @@ document.head.appendChild(api);
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
+        builder: (context, setDialogState) {
+          _midiMixerDialogRefresh = setDialogState;
+          return AlertDialog(
         backgroundColor: const Color(0xFF18212C),
         title: Row(
           children: [
@@ -2103,15 +2205,26 @@ document.head.appendChild(api);
                               ),
                             ),
                             Expanded(
-                              child: Slider(
-                                min: 0,
-                                max: 100,
-                                divisions: 100,
-                                value: level,
-                                onChanged: (value) {
-                                  setState(() => _midiDrumLevels[group] = value);
-                                  setDialogState(() {});
-                                },
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  _buildMidiActivityLed(
+                                    _isMidiIndicatorActive(
+                                      _midiDrumIndicatorKey(group),
+                                    ),
+                                  ),
+                                  Slider(
+                                    min: 0,
+                                    max: 100,
+                                    divisions: 100,
+                                    value: level,
+                                    onChanged: (value) {
+                                      setState(() => _midiDrumLevels[group] = value);
+                                      setDialogState(() {});
+                                    },
+                                  ),
+                                ],
                               ),
                             ),
                             SizedBox(
@@ -2166,14 +2279,25 @@ document.head.appendChild(api);
                             ),
                           ),
                           Expanded(
-                            child: Slider(
-                              min: 0,
-                              max: 100,
-                              divisions: 100,
-                              value: _midiMixerLevels[index],
-                              onChanged: available
-                                  ? (value) => _setMidiMixerLevel(index, value, setDialogState)
-                                  : null,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                _buildMidiActivityLed(
+                                  _isMidiIndicatorActive(
+                                    _midiChannelIndicatorKey(index),
+                                  ),
+                                ),
+                                Slider(
+                                  min: 0,
+                                  max: 100,
+                                  divisions: 100,
+                                  value: _midiMixerLevels[index],
+                                  onChanged: available
+                                      ? (value) => _setMidiMixerLevel(index, value, setDialogState)
+                                      : null,
+                                ),
+                              ],
                             ),
                           ),
                           SizedBox(
@@ -2206,6 +2330,46 @@ document.head.appendChild(api);
           ),
         ],
       ),
+        },
+      ),
+    );
+    _midiMixerDialogRefresh = null;
+  }
+
+  Widget _buildMidiActivityLed(bool active) {
+    return SizedBox(
+      height: 13,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 90),
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: active ? const Color(0xFF39F56A) : Colors.white24,
+              boxShadow: active
+                  ? const [
+                      BoxShadow(
+                        color: Color(0xAA39F56A),
+                        blurRadius: 7,
+                        spreadRadius: 1,
+                      ),
+                    ]
+                  : const [],
+            ),
+          ),
+          const SizedBox(width: 5),
+          Text(
+            active ? 'กำลังเล่น' : ' ',
+            style: TextStyle(
+              fontSize: 9,
+              height: 1,
+              color: active ? const Color(0xFF39F56A) : Colors.white24,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -2338,6 +2502,11 @@ document.head.appendChild(api);
   void dispose() {
     _completedSubscription?.cancel();
     _midiPositionSubscription?.cancel();
+    _midiEventSubscription?.cancel();
+    for (final timer in _midiActivityTimers.values) {
+      timer.cancel();
+    }
+    _midiActivityTimers.clear();
     final midi = _midiPlayer;
     _midiPlayer = null;
     final soundFontPlayer = _soundFontPlayer;

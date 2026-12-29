@@ -2329,7 +2329,7 @@ document.head.appendChild(api);
             child: const Text('เริ่มเพลงใหม่เพื่อใช้ค่ากลอง'),
           ),
         ],
-      ),
+      );
         },
       ),
     );

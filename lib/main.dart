@@ -1405,22 +1405,35 @@ document.head.appendChild(api);
   Future<void> _chooseFiles() async {
     final result = await FilePicker.platform.pickFiles(
       allowMultiple: true,
-      type: FileType.custom,
-      allowedExtensions: [
-        'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg',
-        'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi',
-        'mid', 'midi', 'kar',
-      ],
+      // Show every file in the selected folder. Some Windows file-picker
+      // filters hide karaoke sidecars such as uppercase .LYR and .CUR.
+      // We filter playable files in Dart below, so sidecars stay visible
+      // without ever becoming separate playlist entries.
+      type: FileType.any,
     );
     if (result == null) return;
 
+    // .LYR and .CUR are companion data files, not playable playlist items.
+    // They remain beside the MIDI file and _loadKaraokeSidecars discovers
+    // them automatically by matching the MIDI filename stem.
+    const playableExtensions = {
+      'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg',
+      'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi',
+      'mid', 'midi', 'kar',
+    };
     final paths = result.files
         .map((file) => file.path)
         .whereType<String>()
         .where((path) => path.isNotEmpty)
+        .where((path) => playableExtensions.contains(
+              path.split('.').last.toLowerCase(),
+            ))
         .toList();
 
-    if (paths.isEmpty) return;
+    if (paths.isEmpty) {
+      _message('ไม่พบไฟล์เพลงที่รองรับ กรุณาเลือกไฟล์ MP3, MP4 หรือ MIDI (.MID/.KAR)');
+      return;
+    }
 
     final firstNewIndex = _playlist.length;
     setState(() {

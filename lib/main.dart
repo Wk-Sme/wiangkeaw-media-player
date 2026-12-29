@@ -2067,7 +2067,11 @@ document.head.appendChild(api);
             event.channel == 9 &&
             event.velocity > 0) {
           final group = _drumGroupForNote(event.note);
-          final gain = (_midiDrumLevels[group] ?? 100.0) / 100.0;
+          // Give the drum mixer an additional 50% of attenuation headroom.
+          // A slider value of 100 now outputs at 50% of the original velocity.
+          const drumOutputScale = 0.5;
+          final gain =
+              (_midiDrumLevels[group] ?? 100.0) / 100.0 * drumOutputScale;
           final velocity = (event.velocity * gain).round().clamp(1, 127).toInt();
           return NoteOnEvent(
             channel: event.channel,
@@ -2115,13 +2119,11 @@ document.head.appendChild(api);
     final midiPlayer = MidiPlayer(player: fontPlayer);
     await midiPlayer.load(midiFile, autoPreload: true);
     midiPlayer.speedMultiplier = _playbackRate;
-    // Initialize each live MIDI channel bus using soundfont_kit's
-    // supported per-channel volume and mute methods.
+    // Start all MIDI channel buses muted, then fade them up to the saved
+    // master/mixer levels. This prevents the first notes of a new song from
+    // briefly playing at the SoundFont engine's previous/default loud level.
     for (var i = 0; i < 16; i++) {
-      midiPlayer.setChannelVolume(
-        i,
-        _volume / 100.0 * (_midiMixerLevels[i] / 100.0),
-      );
+      midiPlayer.setChannelVolume(i, 0.0);
       midiPlayer.setChannelMute(i, _midiMixerMuted[i]);
     }
 
@@ -2146,6 +2148,28 @@ document.head.appendChild(api);
     });
 
     await midiPlayer.play();
+
+    // Fade in over ~280 ms to the current master and per-channel mixer
+    // settings. Reapply the target gain after playback starts because MIDI
+    // files may contain initial channel-volume controller events.
+    const fadeSteps = 8;
+    for (var step = 1; step <= fadeSteps; step++) {
+      if (!mounted || !identical(_midiPlayer, midiPlayer)) return;
+      final fade = step / fadeSteps;
+      for (var i = 0; i < 16; i++) {
+        midiPlayer.setChannelVolume(
+          i,
+          (_volume / 100.0) *
+              (_midiMixerLevels[i] / 100.0) *
+              fade,
+        );
+        midiPlayer.setChannelMute(i, _midiMixerMuted[i]);
+      }
+      if (step < fadeSteps) {
+        await Future<void>.delayed(const Duration(milliseconds: 35));
+      }
+    }
+
     if (!mounted) return;
     setState(() {
       _midiPlaying = true;

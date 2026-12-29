@@ -66,6 +66,7 @@ class _PlayerPageState extends State<PlayerPage> {
   String? _soundFontPath;
   bool _midiPlaying = false;
   bool _midiCompletionHandled = false;
+  Future<void>? _soundFontRestoreTask;
   final List<_KaraokeLine> _karaokeLines = <_KaraokeLine>[];
   final List<_KaraokePoint> _karaokePoints = <_KaraokePoint>[];
   List<MidiLyricSpan> _embeddedMidiLyrics = <MidiLyricSpan>[];
@@ -134,7 +135,8 @@ class _PlayerPageState extends State<PlayerPage> {
     _browserAddressController.text = 'https://www.youtube.com';
     unawaited(_loadSavedPlaylists());
     unawaited(_loadSavedYouTubeApiKey());
-    unawaited(_restoreSavedSoundFont());
+    _soundFontRestoreTask = _restoreSavedSoundFont();
+    unawaited(_soundFontRestoreTask!);
     unawaited(_initializeWebView());
     _completedSubscription = _player.stream.completed.listen((completed) {
       if (completed && !_handlingCompletion) {
@@ -1107,25 +1109,32 @@ document.head.appendChild(api);
         var cursorIndex = 0;
         var previousCursorTick = 0;
         // NCN's first four text lines are header/delimiter; lyric data starts
-        // on line 5. Each CP874 byte becomes one Unicode code point. Thai
-        // combining marks share the previous visible character's timestamp.
+        // on line 5. The CUR stream contains one timing entry for each line
+        // break marker AND each lyric character (including Thai vowel/tone
+        // marks). Consume the line marker first; otherwise every character is
+        // shifted by one timing entry and the drift grows on every lyric line.
         for (final rawLine in lines.skip(4)) {
-          if (rawLine.isEmpty) continue;
+          var lineStartTick = previousCursorTick;
+          if (cursorIndex < cursorTicks.length) {
+            lineStartTick = cursorTicks[cursorIndex++];
+          }
+          if (lineStartTick < previousCursorTick) {
+            lineStartTick = previousCursorTick;
+          }
+          previousCursorTick = lineStartTick;
+
           final graphemes = _splitKaraokeCharacters(rawLine);
           final lineTicks = <int>[];
           final visibleCharacters = <String>[];
           for (final grapheme in graphemes) {
             final runeCount = grapheme.runes.length;
-            var tick = lineTicks.isEmpty
-                ? (cursorTicks.isNotEmpty ? cursorTicks.first : 0)
-                : lineTicks.last;
+            var tick = lineTicks.isEmpty ? lineStartTick : lineTicks.last;
             for (var r = 0; r < runeCount; r++) {
               if (cursorIndex < cursorTicks.length) {
-                tick = cursorTicks[cursorIndex];
+                tick = cursorTicks[cursorIndex++];
               }
               if (tick < previousCursorTick) tick = previousCursorTick;
               previousCursorTick = tick;
-              cursorIndex++;
             }
             if (grapheme == '/') continue;
             visibleCharacters.add(grapheme);
@@ -1166,8 +1175,18 @@ document.head.appendChild(api);
 
   void _updateKaraokePosition(Duration position, MidiPlayer midiPlayer) {
     if (_karaokePoints.isNotEmpty) {
-      final bpm = midiPlayer.currentBpm > 0 ? midiPlayer.currentBpm : 120.0;
-      final ncnTick = (position.inMilliseconds * bpm * 24 / 60000).floor();
+      // Convert elapsed playback time back to the MIDI's absolute tick using
+      // its tempo map. Multiplying the entire elapsed time by currentBpm is
+      // inaccurate for songs containing tempo changes.
+      final tempoMap = midiPlayer.timeline?.tempoMap;
+      final ppq = tempoMap?.ppq ?? 480;
+      final midiTick = tempoMap?.durationToTick(position) ??
+          (position.inMilliseconds *
+                  (midiPlayer.currentBpm > 0 ? midiPlayer.currentBpm : 120.0) *
+                  ppq /
+                  60000)
+              .round();
+      final ncnTick = (midiTick * 24 / ppq).floor();
       var found = -1;
       for (var i = 0; i < _karaokePoints.length; i++) {
         if (_karaokePoints[i].tick <= ncnTick) {
@@ -1363,7 +1382,13 @@ document.head.appendChild(api);
       if (oldPlayer != null) await oldPlayer.dispose();
       if (mounted) setState(() {});
     } catch (e) {
+      _soundFontFile = null;
+      _soundFontPlayer = null;
+      _soundFontPath = null;
       debugPrint('Could not restore saved SoundFont: $e');
+      if (mounted) {
+        _message('โหลด SoundFont ที่บันทึกไว้ไม่สำเร็จ กรุณาเลือกไฟล์ใหม่: $e');
+      }
     }
   }
 
@@ -1437,6 +1462,9 @@ document.head.appendChild(api);
   }
 
   Future<void> _playMidiFile(String path) async {
+    // initState restores the last selected SoundFont asynchronously. Wait for
+    // that attempt before asking the user to select it again.
+    await _soundFontRestoreTask;
     var fontPlayer = _soundFontPlayer;
     if (fontPlayer == null) {
       _message('เลือก SoundFont สำหรับเล่น MIDI ก่อนครับ');
@@ -1934,7 +1962,7 @@ document.head.appendChild(api);
                   TextButton.icon(
                     onPressed: _busy ? null : _chooseSoundFont,
                     icon: const Icon(Icons.piano),
-                    label: Text(_soundFontPath == null ? 'SoundFont' : 'SF Loaded'),
+                    label: Text(_soundFontPlayer == null ? 'SoundFont' : 'SF Loaded'),
                   ),
                   TextButton.icon(
                     onPressed: () async {

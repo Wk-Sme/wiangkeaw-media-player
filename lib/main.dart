@@ -973,6 +973,40 @@ document.head.appendChild(api);
   // NCN/Nick Karaoke .LYR files are commonly Windows-874 / TIS-620.
   // Decode the Thai code page directly so no extra package is required.
   String _decodeThaiLyrics(List<int> bytes) {
+    // NCN .LYR files use the Windows-874 / TIS-620 Thai byte layout.
+    // Important: bytes E0-EF are the leading Thai vowels/upper Thai range
+    // U+0E40..U+0E4F, not U+0E30..U+0E3A. The previous mapping duplicated
+    // Thai vowels and corrupted the lyric text shown on screen.
+    const windows874Extension = <int, int>{
+      0x80: 0x20ac, // €
+      0x82: 0x201a,
+      0x83: 0x0192,
+      0x84: 0x201e,
+      0x85: 0x2026,
+      0x86: 0x2020,
+      0x87: 0x2021,
+      0x88: 0x02c6,
+      0x89: 0x2030,
+      0x8a: 0x0160,
+      0x8b: 0x2039,
+      0x8c: 0x0152,
+      0x8e: 0x017d,
+      0x91: 0x2018,
+      0x92: 0x2019,
+      0x93: 0x201c,
+      0x94: 0x201d,
+      0x95: 0x2022,
+      0x96: 0x2013,
+      0x97: 0x2014,
+      0x98: 0x02dc,
+      0x99: 0x2122,
+      0x9a: 0x0161,
+      0x9b: 0x203a,
+      0x9c: 0x0153,
+      0x9e: 0x017e,
+      0x9f: 0x0178,
+    };
+
     final codePoints = <int>[];
     for (final raw in bytes) {
       final b = raw & 0xff;
@@ -981,28 +1015,24 @@ document.head.appendChild(api);
       } else if (b >= 0xa1 && b <= 0xda) {
         codePoints.add(0x0e01 + (b - 0xa1));
       } else if (b == 0xdf) {
-        codePoints.add(0x0e2f);
-      } else if (b >= 0xe0 && b <= 0xea) {
-        codePoints.add(0x0e30 + (b - 0xe0));
-      } else if (b == 0xef) {
         codePoints.add(0x0e3f);
+      } else if (b >= 0xe0 && b <= 0xef) {
+        codePoints.add(0x0e40 + (b - 0xe0));
       } else if (b >= 0xf0 && b <= 0xf9) {
-        codePoints.add(0x0e40 + (b - 0xf0));
-      } else if (b >= 0xfb && b <= 0xfe) {
-        codePoints.add(0x0e4a + (b - 0xfb));
+        codePoints.add(0x0e50 + (b - 0xf0));
+      } else if (b == 0xfa) {
+        codePoints.add(0x0e5a);
+      } else if (b == 0xfb) {
+        codePoints.add(0x0e5b);
       } else if (b == 0xa0) {
         codePoints.add(0x00a0);
-      } else if (b == 0x80) {
-        codePoints.add(0x20ac);
-      } else if (b == 0x85) {
-        codePoints.add(0x2026);
-      } else if (b == 0x91 || b == 0x92) {
-        codePoints.add(b == 0x91 ? 0x2018 : 0x2019);
-      } else if (b == 0x93 || b == 0x94) {
-        codePoints.add(b == 0x93 ? 0x201c : 0x201d);
-      } else if (b == 0x96 || b == 0x97) {
-        codePoints.add(b == 0x96 ? 0x2013 : 0x2014);
+      } else if (windows874Extension.containsKey(b)) {
+        codePoints.add(windows874Extension[b]!);
+      } else if (b == 0x0d || b == 0x0a || b == 0x09) {
+        codePoints.add(b);
       } else {
+        // Undefined bytes in Windows-874 are kept as replacement characters
+        // rather than silently being interpreted as unrelated Thai letters.
         codePoints.add(0xfffd);
       }
     }

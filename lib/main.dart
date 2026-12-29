@@ -64,6 +64,7 @@ class _PlayerPageState extends State<PlayerPage> {
   MidiPlayer? _midiPlayer;
   StreamSubscription<Duration>? _midiPositionSubscription;
   String? _soundFontPath;
+  final List<String> _savedSoundFontPaths = <String>[];
   bool _midiPlaying = false;
   bool _midiCompletionHandled = false;
   Future<void>? _soundFontRestoreTask;
@@ -1421,29 +1422,105 @@ document.head.appendChild(api);
     }
   }
 
+  String _soundFontDisplayName(String path) {
+    return path.split(Platform.pathSeparator).last;
+  }
+
   Future<void> _restoreSavedSoundFont() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final savedPath = prefs.getString('karaoke_soundfont_path')?.trim() ?? '';
-      if (savedPath.isEmpty || !await File(savedPath).exists()) return;
+      final savedPaths = prefs.getStringList('karaoke_soundfont_paths') ??
+          <String>[];
+      final legacyPath =
+          prefs.getString('karaoke_soundfont_path')?.trim() ?? '';
 
-      await _ensureSoLoudInitialized();
-      final loadedFont = await SoundFontFile.fromFile(savedPath);
-      final newPlayer = loadedFont.createPlayer();
-      final oldPlayer = _soundFontPlayer;
-      _soundFontFile = loadedFont;
-      _soundFontPlayer = newPlayer;
-      _soundFontPath = savedPath;
-      if (oldPlayer != null) await oldPlayer.dispose();
-      if (mounted) setState(() {});
+      _savedSoundFontPaths
+        ..clear()
+        ..addAll(savedPaths.where((path) => path.trim().isNotEmpty));
+
+      // Migrate the previous single-SoundFont setting into the saved list.
+      if (legacyPath.isNotEmpty &&
+          !_savedSoundFontPaths.contains(legacyPath)) {
+        _savedSoundFontPaths.insert(0, legacyPath);
+        await prefs.setStringList(
+          'karaoke_soundfont_paths',
+          _savedSoundFontPaths,
+        );
+      }
+
+      final selectedPath = legacyPath.isNotEmpty
+          ? legacyPath
+          : (_savedSoundFontPaths.isNotEmpty
+              ? _savedSoundFontPaths.first
+              : '');
+      if (selectedPath.isEmpty || !await File(selectedPath).exists()) {
+        if (mounted) setState(() {});
+        return;
+      }
+
+      await _loadSoundFontPath(selectedPath, showMessage: false);
     } catch (e) {
-      _soundFontFile = null;
-      _soundFontPlayer = null;
-      _soundFontPath = null;
       debugPrint('Could not restore saved SoundFont: $e');
       if (mounted) {
-        _message('โหลด SoundFont ที่บันทึกไว้ไม่สำเร็จ กรุณาเลือกไฟล์ใหม่: $e');
+        _message('โหลด SoundFont ที่บันทึกไว้ไม่สำเร็จ: $e');
       }
+    }
+  }
+
+  Future<void> _saveSoundFontList({String? selectedPath}) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+      'karaoke_soundfont_paths',
+      _savedSoundFontPaths,
+    );
+    if (selectedPath == null || selectedPath.isEmpty) {
+      await prefs.remove('karaoke_soundfont_path');
+    } else {
+      await prefs.setString('karaoke_soundfont_path', selectedPath);
+    }
+  }
+
+  Future<void> _loadSoundFontPath(
+    String path, {
+    bool showMessage = true,
+  }) async {
+    if (!await File(path).exists()) {
+      _message('ไม่พบไฟล์ SoundFont: $path');
+      return;
+    }
+
+    if (mounted) setState(() => _busy = true);
+    try {
+      await _stopMidiPlayback();
+      await _player.pause();
+      await _ensureSoLoudInitialized();
+
+      final loadedFont = await SoundFontFile.fromFile(path);
+      final newPlayer = loadedFont.createPlayer();
+      final oldPlayer = _soundFontPlayer;
+
+      _soundFontFile = loadedFont;
+      _soundFontPlayer = newPlayer;
+      _soundFontPath = path;
+
+      if (!_savedSoundFontPaths.contains(path)) {
+        _savedSoundFontPaths.add(path);
+      }
+      await _saveSoundFontList(selectedPath: path);
+
+      if (oldPlayer != null) await oldPlayer.dispose();
+
+      if (mounted) {
+        setState(() {});
+        if (showMessage) {
+          _message('เลือก SoundFont แล้ว: ${_soundFontDisplayName(path)}');
+        }
+      }
+    } catch (e) {
+      if (showMessage) _message('โหลด SoundFont ไม่สำเร็จ: $e');
+      rethrow;
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -1455,35 +1532,36 @@ document.head.appendChild(api);
     );
     if (result == null || result.files.single.path == null) return;
 
-    final path = result.files.single.path!;
-    if (mounted) setState(() => _busy = true);
     try {
+      await _loadSoundFontPath(result.files.single.path!);
+    } catch (_) {
+      // _loadSoundFontPath already reports the loading error.
+    }
+  }
+
+  Future<void> _removeSavedSoundFont(String path) async {
+    _savedSoundFontPaths.remove(path);
+    final isSelected = _soundFontPath == path;
+
+    if (isSelected) {
       await _stopMidiPlayback();
-      await _player.pause();
-
-      await _ensureSoLoudInitialized();
-
-      final loadedFont = await SoundFontFile.fromFile(path);
-      final newPlayer = loadedFont.createPlayer();
-
       final oldPlayer = _soundFontPlayer;
-      _soundFontPlayer = newPlayer;
-      _soundFontFile = loadedFont;
-      _soundFontPath = path;
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('karaoke_soundfont_path', path);
-      if (oldPlayer != null) {
-        await oldPlayer.dispose();
-      }
+      _soundFontPlayer = null;
+      _soundFontFile = null;
+      _soundFontPath = null;
+      if (oldPlayer != null) await oldPlayer.dispose();
+    }
 
-      if (mounted) {
-        setState(() {});
-        _message('โหลด SoundFont สำเร็จ: ${path.split(Platform.pathSeparator).last}');
-      }
-    } catch (e) {
-      _message('โหลด SoundFont ไม่สำเร็จ: $e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
+    await _saveSoundFontList(
+      selectedPath: isSelected ? null : _soundFontPath,
+    );
+    if (mounted) {
+      setState(() {});
+      _message(
+        isSelected
+            ? 'ลบ SoundFont ออกจากรายการแล้ว กรุณาเลือกไฟล์ก่อนเล่น MIDI'
+            : 'ลบ SoundFont ออกจากรายการแล้ว',
+      );
     }
   }
 
@@ -2014,10 +2092,106 @@ document.head.appendChild(api);
                     icon: const Icon(Icons.playlist_add),
                     label: const Text('เพิ่มหลายไฟล์'),
                   ),
-                  TextButton.icon(
-                    onPressed: _busy ? null : _chooseSoundFont,
-                    icon: const Icon(Icons.piano),
-                    label: Text(_soundFontPlayer == null ? 'SoundFont' : 'SF Loaded'),
+                  PopupMenuButton<String>(
+                    enabled: !_busy,
+                    tooltip: 'จัดการ SoundFont',
+                    onSelected: (value) async {
+                      if (value == '__add_soundfont__') {
+                        await _chooseSoundFont();
+                      } else if (value.startsWith('__select__:')) {
+                        await _loadSoundFontPath(
+                          value.substring('__select__:'.length),
+                        );
+                      } else if (value.startsWith('__delete__:')) {
+                        await _removeSavedSoundFont(
+                          value.substring('__delete__:'.length),
+                        );
+                      }
+                    },
+                    itemBuilder: (context) => <PopupMenuEntry<String>>[
+                      PopupMenuItem<String>(
+                        value: '__add_soundfont__',
+                        child: const Row(
+                          children: [
+                            Icon(Icons.add, size: 18),
+                            SizedBox(width: 8),
+                            Text('เพิ่ม SoundFont จากไฟล์'),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuDivider(),
+                      if (_savedSoundFontPaths.isEmpty)
+                        const PopupMenuItem<String>(
+                          enabled: false,
+                          child: Text('ยังไม่มี SoundFont ที่บันทึกไว้'),
+                        ),
+                      ..._savedSoundFontPaths.expand(
+                        (path) => <PopupMenuEntry<String>>[
+                          PopupMenuItem<String>(
+                            value: '__select__:$path',
+                            child: Row(
+                              children: [
+                                Icon(
+                                  _soundFontPath == path
+                                      ? Icons.radio_button_checked
+                                      : Icons.radio_button_unchecked,
+                                  size: 18,
+                                  color: _soundFontPath == path
+                                      ? Theme.of(context).colorScheme.primary
+                                      : null,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    _soundFontDisplayName(path),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                if (_soundFontPath == path)
+                                  const Text(' ใช้อยู่'),
+                              ],
+                            ),
+                          ),
+                          PopupMenuItem<String>(
+                            value: '__delete__:$path',
+                            child: Padding(
+                              padding: const EdgeInsets.only(left: 28),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.delete_outline,
+                                    size: 17,
+                                    color: Colors.redAccent,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    'ลบออกจากรายการ',
+                                    style: TextStyle(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .error,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.piano),
+                        const SizedBox(width: 5),
+                        Text(
+                          _soundFontPlayer == null
+                              ? 'SoundFont'
+                              : _soundFontDisplayName(_soundFontPath ?? ''),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
                   ),
                   TextButton.icon(
                     onPressed: () async {

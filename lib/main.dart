@@ -1,4 +1,4 @@
-import 'dart:async';
+ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -277,7 +277,7 @@ document.head.appendChild(api);
       return;
     }
     try {
-      await _player.pause();
+      await _pauseLocalPlaybackForYouTube();
       if (mounted) {
         setState(() {
           _youtubeCurrentVideoId = videoId;
@@ -329,7 +329,29 @@ document.head.appendChild(api);
     }
   }
 
+  // Pause both local playback engines before entering any YouTube mode.
+  // MIDI uses its own SoundFont player, so pausing media_kit alone is not enough.
+  Future<void> _pauseLocalPlaybackForYouTube() async {
+    final midi = _midiPlayer;
+    if (midi != null) {
+      try {
+        await midi.pause();
+      } catch (_) {
+        // If pause is unavailable for the current MIDI state, stop it as a
+        // fallback so it cannot continue underneath YouTube.
+        try {
+          await midi.stop();
+        } catch (_) {}
+      }
+      if (mounted) setState(() => _midiPlaying = false);
+    }
+    try {
+      await _player.pause();
+    } catch (_) {}
+  }
+
   Future<void> _openYouTube() async {
+    await _pauseLocalPlaybackForYouTube();
     _browserAddressController.text = 'https://www.youtube.com';
     _youtubeSearchUrl = 'https://www.youtube.com';
     if (!_webviewInitialized) {
@@ -344,6 +366,7 @@ document.head.appendChild(api);
   }
 
   Future<void> _searchYouTubeInBrowser(String query) async {
+    await _pauseLocalPlaybackForYouTube();
     final value = query.trim();
     if (value.isEmpty) {
       _message('กรุณาพิมพ์ชื่อเพลงหรือศิลปินที่ต้องการค้นหา');
@@ -366,6 +389,7 @@ document.head.appendChild(api);
   }
 
   Future<void> _searchYouTube(String query) async {
+    await _pauseLocalPlaybackForYouTube();
     final value = query.trim();
     if (value.isEmpty) {
       _message('กรุณาพิมพ์ชื่อเพลงหรือศิลปินที่ต้องการค้นหา');
@@ -796,6 +820,7 @@ document.head.appendChild(api);
   }
 
   Future<void> _openBrowserUrl() async {
+    await _pauseLocalPlaybackForYouTube();
     if (!_webviewInitialized) {
       _message('เบราว์เซอร์กำลังเริ่มต้น กรุณารอสักครู่');
       return;
@@ -1997,12 +2022,7 @@ document.head.appendChild(api);
                   TextButton.icon(
                     onPressed: () async {
                       if (!_showBrowser) {
-                        if (_midiPlayer != null && _midiPlaying) {
-                          await _midiPlayer!.pause();
-                          _midiPlaying = false;
-                        } else {
-                          await _player.pause();
-                        }
+                        await _pauseLocalPlaybackForYouTube();
                         setState(() {
                           _showBrowser = true;
                           _youtubeMode = 0;

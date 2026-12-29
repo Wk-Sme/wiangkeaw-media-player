@@ -869,13 +869,17 @@ document.head.appendChild(api);
       setState(() => _volume = nextVolume);
     }
 
-    // Control MIDI channel levels independently from media_kit.
+    // Control the actual MIDI channel buses through soundfont_kit's
+    // public MidiPlayer API. Do not write to channels[i].volume directly:
+    // the channel state is not the reliable live-bus control path.
     final midi = _midiPlayer;
     if (midi != null) {
-      final channels = midi.channels.toList();
-      for (var i = 0; i < channels.length && i < 16; i++) {
-        channels[i].volume = nextVolume / 100.0 *
-            (_midiMixerMuted[i] ? 0.0 : _midiMixerLevels[i] / 100.0);
+      for (var i = 0; i < 16; i++) {
+        midi.setChannelVolume(
+          i,
+          nextVolume / 100.0 * (_midiMixerLevels[i] / 100.0),
+        );
+        midi.setChannelMute(i, _midiMixerMuted[i]);
       }
     }
 
@@ -1618,11 +1622,14 @@ document.head.appendChild(api);
     final midiPlayer = MidiPlayer(player: fontPlayer);
     await midiPlayer.load(midiFile, autoPreload: true);
     midiPlayer.speedMultiplier = _playbackRate;
-    // Match Phase 1: apply volume through the actual MIDI channel objects.
-    final midiChannels = midiPlayer.channels.toList();
-    for (var i = 0; i < midiChannels.length && i < 16; i++) {
-      midiChannels[i].volume = _volume / 100.0 *
-          (_midiMixerMuted[i] ? 0.0 : _midiMixerLevels[i] / 100.0);
+    // Initialize each live MIDI channel bus using soundfont_kit's
+    // supported per-channel volume and mute methods.
+    for (var i = 0; i < 16; i++) {
+      midiPlayer.setChannelVolume(
+        i,
+        _volume / 100.0 * (_midiMixerLevels[i] / 100.0),
+      );
+      midiPlayer.setChannelMute(i, _midiMixerMuted[i]);
     }
 
     _midiPlayer = midiPlayer;
@@ -1937,10 +1944,13 @@ document.head.appendChild(api);
   void _applyMidiMixerChannel(int index) {
     final midi = _midiPlayer;
     if (midi == null || index < 0 || index >= 16) return;
-    final channels = midi.channels.toList();
-    if (index >= channels.length) return;
-    channels[index].volume = _volume / 100.0 *
-        (_midiMixerMuted[index] ? 0.0 : _midiMixerLevels[index] / 100.0);
+
+    // Use MidiPlayer's live per-channel bus controls.
+    midi.setChannelVolume(
+      index,
+      _volume / 100.0 * (_midiMixerLevels[index] / 100.0),
+    );
+    midi.setChannelMute(index, _midiMixerMuted[index]);
   }
 
   void _setMidiMixerLevel(int index, double value, StateSetter refreshDialog) {

@@ -121,6 +121,30 @@ class _PlayerPageState extends State<PlayerPage> {
   // Per-MIDI-channel mixer levels (0..100); channel 10 is the GM percussion channel.
   final List<double> _midiMixerLevels = List<double>.filled(16, 100.0);
   final List<bool> _midiMixerMuted = List<bool>.filled(16, false);
+
+  // Separate velocity trims for General MIDI percussion note families.
+  // These are applied to NoteOn events on MIDI channel 10 before sequencing.
+  static const List<String> _midiDrumGroupOrder = <String>[
+    'kick', 'snare', 'clap', 'hihat', 'tom', 'cymbal', 'other',
+  ];
+  static const Map<String, String> _midiDrumGroupLabels = <String, String>{
+    'kick': 'กระเดื่อง (Kick)',
+    'snare': 'สแนร์ (Snare)',
+    'clap': 'แคลป (Clap)',
+    'hihat': 'ไฮแฮต (Hi-Hat)',
+    'tom': 'ทอม (Tom)',
+    'cymbal': 'ฉาบ (Cymbal)',
+    'other': 'เพอร์คัสชันอื่น',
+  };
+  final Map<String, double> _midiDrumLevels = <String, double>{
+    'kick': 50.0,
+    'snare': 45.0,
+    'clap': 40.0,
+    'hihat': 35.0,
+    'tom': 45.0,
+    'cymbal': 35.0,
+    'other': 40.0,
+  };
   static const Map<String, List<double>> _eqPresets = {
     'Natural Hi-Fi': [-0.5, 0.5, 0.5, 0.0, 0.3, 0.5, 0.3, 0.0, -0.5, -1.0],
     'Studio Vocal': [-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 1.0, 0.3, -0.5, -1.0],
@@ -1603,6 +1627,53 @@ document.head.appendChild(api);
     await _player.stop();
   }
 
+  String _drumGroupForNote(int note) {
+    if (note == 35 || note == 36) return 'kick';
+    if (note == 38 || note == 40) return 'snare';
+    if (note == 39) return 'clap';
+    if (note == 42 || note == 44 || note == 46) return 'hihat';
+    if (const <int>{41, 43, 45, 47, 48, 50}.contains(note)) return 'tom';
+    if (const <int>{49, 51, 52, 55, 57, 59}.contains(note)) return 'cymbal';
+    return 'other';
+  }
+
+  MidiFile _applyMidiDrumMix(MidiFile source) {
+    final adjustedTracks = source.tracks.map((track) {
+      final adjustedEvents = track.events.map<MidiEvent>((event) {
+        // GM percussion is channel index 9 (MIDI Channel 10).
+        // Velocity-zero NoteOn events are NoteOff messages and must remain zero.
+        if (event is NoteOnEvent &&
+            event.channel == 9 &&
+            event.velocity > 0) {
+          final group = _drumGroupForNote(event.note);
+          final gain = (_midiDrumLevels[group] ?? 100.0) / 100.0;
+          final velocity = (event.velocity * gain).round().clamp(1, 127).toInt();
+          return NoteOnEvent(
+            channel: event.channel,
+            note: event.note,
+            velocity: velocity,
+            deltaTime: event.deltaTime,
+            absoluteTick: event.absoluteTick,
+          );
+        }
+        return event;
+      }).toList(growable: false);
+      return MidiTrack(
+        trackNumber: track.trackNumber,
+        name: track.name,
+        events: adjustedEvents,
+      );
+    }).toList(growable: false);
+
+    return MidiFile(header: source.header, tracks: adjustedTracks);
+  }
+
+  Future<void> _restartMidiWithDrumMix() async {
+    final path = _currentPath;
+    if (path == null || !_isMidiFile(path)) return;
+    await _playMidiFile(path);
+  }
+
   Future<void> _playMidiFile(String path) async {
     // Keep the saved SoundFont restore and NCN karaoke features, but preserve
     // the original Phase 1 MIDI playback sequence that produced correct sound.
@@ -1618,41 +1689,19 @@ document.head.appendChild(api);
     await _player.stop();
     await _stopMidiPlayback();
 
-    final midiFile = await MidiReader.fromFile(File(path));
+    final parsedMidiFile = await MidiReader.fromFile(File(path));
+    final midiFile = _applyMidiDrumMix(parsedMidiFile);
     final midiPlayer = MidiPlayer(player: fontPlayer);
-
-    // Load the MIDI timeline first, then explicitly preload every preset
-    // referenced by Program Change events. This avoids relying only on the
-    // channel's first/default preset when a song changes instruments later.
-    await midiPlayer.load(midiFile, autoPreload: false);
-    await midiPlayer.preloadSongPresets();
-
+    await midiPlayer.load(midiFile, autoPreload: true);
     midiPlayer.speedMultiplier = _playbackRate;
-
-    // General MIDI uses zero-based channel 9 (MIDI Channel 10) for drums.
-    // soundfont_kit initializes that channel with the percussion bank (128);
-    // keep it intact and do not force a melodic bank/program onto it.
-    // Apply mixer levels only after preset preparation so channel setup does
-    // not interfere with instrument selection or preset preloading.
+    // Initialize each live MIDI channel bus using soundfont_kit's
+    // supported per-channel volume and mute methods.
     for (var i = 0; i < 16; i++) {
       midiPlayer.setChannelVolume(
         i,
-        (_volume / 100.0 * (_midiMixerLevels[i] / 100.0))
-            .clamp(0.0, 1.0)
-            .toDouble(),
+        _volume / 100.0 * (_midiMixerLevels[i] / 100.0),
       );
       midiPlayer.setChannelMute(i, _midiMixerMuted[i]);
-    }
-
-    // Diagnostic summary: makes missing/incorrect GM presets visible in the
-    // Windows debug console without changing the sound or MIDI event stream.
-    for (final channelIndex in midiPlayer.usedChannels) {
-      final channel = midiPlayer.channels[channelIndex];
-      debugPrint(
-        '[MIDI] CH ${channelIndex + 1} '
-        'bank=${channel.bank} program=${channel.program} '
-        'instrument=${midiPlayer.getSuggestedInstrumentName(channelIndex)}',
-      );
     }
 
     _midiPlayer = midiPlayer;
@@ -1996,6 +2045,14 @@ document.head.appendChild(api);
         _midiMixerLevels[i] = 100.0;
         _midiMixerMuted[i] = false;
       }
+      _midiDrumLevels
+        ..['kick'] = 50.0
+        ..['snare'] = 45.0
+        ..['clap'] = 40.0
+        ..['hihat'] = 35.0
+        ..['tom'] = 45.0
+        ..['cymbal'] = 35.0
+        ..['other'] = 40.0;
     });
     refreshDialog(() {});
     for (var i = 0; i < 16; i++) {
@@ -2024,10 +2081,52 @@ document.head.appendChild(api);
           child: _midiPlayer == null
               ? const Center(child: Text('กรุณาเปิดเพลง MIDI/KAR ก่อน'))
               : ListView.separated(
-                  itemCount: 16,
+                  itemCount: _midiDrumGroupOrder.length + 16,
                   separatorBuilder: (_, __) =>
                       const Divider(height: 1, color: Colors.white12),
-                  itemBuilder: (context, index) {
+                  itemBuilder: (context, itemIndex) {
+                    if (itemIndex < _midiDrumGroupOrder.length) {
+                      final group = _midiDrumGroupOrder[itemIndex];
+                      final level = _midiDrumLevels[group] ?? 0.0;
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 3),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 125,
+                              child: Text(
+                                _midiDrumGroupLabels[group] ?? group,
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: Color(0xFFFFC857),
+                                ),
+                              ),
+                            ),
+                            Expanded(
+                              child: Slider(
+                                min: 0,
+                                max: 100,
+                                divisions: 100,
+                                value: level,
+                                onChanged: (value) {
+                                  setState(() => _midiDrumLevels[group] = value);
+                                  setDialogState(() {});
+                                },
+                              ),
+                            ),
+                            SizedBox(
+                              width: 38,
+                              child: Text(
+                                '${level.round()}%',
+                                textAlign: TextAlign.end,
+                                style: const TextStyle(fontSize: 10),
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    }
+                    final index = itemIndex - _midiDrumGroupOrder.length;
                     final isDrum = index == 9;
                     final available = index < _midiPlayer!.channels.length;
                     final muted = _midiMixerMuted[index];
@@ -2095,6 +2194,15 @@ document.head.appendChild(api);
           TextButton(
             onPressed: () => Navigator.pop(dialogContext),
             child: const Text('ปิด'),
+          ),
+          FilledButton(
+            onPressed: _currentPath != null && _isMidiFile(_currentPath!)
+                ? () async {
+                    Navigator.pop(dialogContext);
+                    await _restartMidiWithDrumMix();
+                  }
+                : null,
+            child: const Text('เริ่มเพลงใหม่เพื่อใช้ค่ากลอง'),
           ),
         ],
       ),

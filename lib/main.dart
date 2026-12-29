@@ -177,6 +177,16 @@ class _PlayerPageState extends State<PlayerPage> {
   final TextEditingController _browserAddressController = TextEditingController();
   final TextEditingController _youtubeSearchController = TextEditingController();
   final TextEditingController _youtubeDirectController = TextEditingController();
+  // Karaoke-only local song search (MID/MIDI/KAR in the current list).
+  final TextEditingController _karaokeSearchController = TextEditingController();
+  Timer? _karaokeSearchDebounce;
+  List<Map<String, String>> _karaokeSearchResults = <Map<String, String>>[];
+  bool _showKaraokeSearchResults = false;
+  bool _karaokeSearchLoading = false;
+  Timer? _youtubeSuggestionDebounce;
+  List<String> _youtubeSuggestions = <String>[];
+  bool _youtubeSuggestionsLoading = false;
+  bool _showYouTubeSuggestions = false;
   String _youtubeApiKey = '';
   int _youtubeMode = 0; // 0: normal YouTube browser, 1: API v3 search/player, 2: direct embedded player
   bool _youtubeSearching = false;
@@ -487,6 +497,117 @@ document.head.appendChild(api);
     await _webviewController.loadUrl(_youtubeSearchUrl);
   }
 
+  void _onYouTubeSearchChanged(String value) {
+    _youtubeSuggestionDebounce?.cancel();
+    final query = value.trim();
+    if (query.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _youtubeSuggestions = <String>[];
+          _showYouTubeSuggestions = false;
+          _youtubeSuggestionsLoading = false;
+        });
+      }
+      return;
+    }
+    _youtubeSuggestionDebounce = Timer(const Duration(milliseconds: 280), () {
+      _fetchYouTubeSuggestions(query);
+    });
+  }
+
+  Future<void> _fetchYouTubeSuggestions(String query) async {
+    if (!mounted) return;
+    setState(() => _youtubeSuggestionsLoading = true);
+    try {
+      final uri = Uri.https('suggestqueries.google.com', '/complete/search', {
+        'client': 'firefox',
+        'ds': 'yt',
+        'q': query,
+      });
+      final response = await http.get(uri).timeout(const Duration(seconds: 5));
+      if (response.statusCode != 200) throw HttpException('HTTP ${response.statusCode}');
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      final raw = decoded is List && decoded.length > 1 && decoded[1] is List
+          ? decoded[1] as List
+          : const <dynamic>[];
+      final suggestions = raw
+          .whereType<String>()
+          .map((item) => item.trim())
+          .where((item) => item.isNotEmpty)
+          .toSet()
+          .take(8)
+          .toList();
+      if (!mounted || _youtubeSearchController.text.trim() != query) return;
+      setState(() {
+        _youtubeSuggestions = suggestions;
+        _showYouTubeSuggestions = suggestions.isNotEmpty;
+        _youtubeSuggestionsLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _youtubeSuggestions = <String>[];
+        _showYouTubeSuggestions = false;
+        _youtubeSuggestionsLoading = false;
+      });
+      debugPrint('YouTube suggestions unavailable: $e');
+    }
+  }
+
+  void _selectYouTubeSuggestion(String suggestion, {required bool browserMode}) {
+    _youtubeSuggestionDebounce?.cancel();
+    _youtubeSearchController.text = suggestion;
+    _youtubeSearchController.selection = TextSelection.collapsed(
+      offset: suggestion.length,
+    );
+    setState(() {
+      _showYouTubeSuggestions = false;
+      _youtubeSuggestions = <String>[];
+    });
+    if (browserMode || _youtubeMode == 0) {
+      _searchYouTubeInBrowser(suggestion);
+    } else {
+      _searchYouTube(suggestion);
+    }
+  }
+
+  Widget _buildYouTubeSuggestions({required bool browserMode}) {
+    if (!_showYouTubeSuggestions || _youtubeSuggestions.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return Container(
+      margin: const EdgeInsets.only(top: 4),
+      constraints: const BoxConstraints(maxHeight: 220),
+      decoration: BoxDecoration(
+        color: const Color(0xFF202936),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFF425064)),
+        boxShadow: const [
+          BoxShadow(color: Colors.black54, blurRadius: 12, offset: Offset(0, 5)),
+        ],
+      ),
+      child: ListView.separated(
+        shrinkWrap: true,
+        padding: EdgeInsets.zero,
+        itemCount: _youtubeSuggestions.length,
+        separatorBuilder: (_, __) => const Divider(height: 1, color: Colors.white12),
+        itemBuilder: (context, index) {
+          final suggestion = _youtubeSuggestions[index];
+          return ListTile(
+            dense: true,
+            leading: const Icon(Icons.music_note, color: Color(0xFF36D69A), size: 20),
+            title: Text(suggestion, maxLines: 1, overflow: TextOverflow.ellipsis),
+            trailing: const Icon(Icons.north_west, size: 16, color: Colors.white54),
+            onTap: () => _selectYouTubeSuggestion(
+              suggestion,
+              browserMode: browserMode,
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> _searchYouTubeInBrowser(String query) async {
     await _pauseLocalPlaybackForYouTube();
     final value = query.trim();
@@ -785,16 +906,39 @@ document.head.appendChild(api);
               Row(
                 children: [
                   Expanded(
-                    child: TextField(
-                      controller: _youtubeSearchController,
-                      textInputAction: TextInputAction.search,
-                      onSubmitted: _searchYouTube,
-                      decoration: const InputDecoration(
-                        hintText: 'ค้นหาชื่อเพลง / ศิลปิน / วิดีโอ',
-                        prefixIcon: Icon(Icons.search),
-                        isDense: true,
-                        border: OutlineInputBorder(),
-                      ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        TextField(
+                          controller: _youtubeSearchController,
+                          textInputAction: TextInputAction.search,
+                          onChanged: _onYouTubeSearchChanged,
+                          onTap: () {
+                            if (_youtubeSuggestions.isNotEmpty) {
+                              setState(() => _showYouTubeSuggestions = true);
+                            }
+                          },
+                          onSubmitted: (value) {
+                            setState(() => _showYouTubeSuggestions = false);
+                            _searchYouTube(value);
+                          },
+                          decoration: InputDecoration(
+                            hintText: 'พิมพ์ชื่อเพลง / นักร้อง แล้วเลือกคำแนะนำ',
+                            prefixIcon: const Icon(Icons.search),
+                            suffixIcon: _youtubeSuggestionsLoading
+                                ? const Padding(
+                                    padding: EdgeInsets.all(12),
+                                    child: SizedBox(width: 16, height: 16,
+                                      child: CircularProgressIndicator(strokeWidth: 2)),
+                                  )
+                                : null,
+                            isDense: true,
+                            border: const OutlineInputBorder(),
+                          ),
+                        ),
+                        _buildYouTubeSuggestions(browserMode: false),
+                      ],
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -878,22 +1022,45 @@ document.head.appendChild(api);
           Row(
             children: [
               Expanded(
-                child: TextField(
-                  controller: _youtubeSearchController,
-                  decoration: InputDecoration(
-                    hintText: 'ค้นหาบนเว็บไซต์ YouTube ปกติ',
-                    isDense: true,
-                    prefixIcon: const Icon(Icons.search),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(10),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TextField(
+                      controller: _youtubeSearchController,
+                      decoration: InputDecoration(
+                        hintText: 'พิมพ์ชื่อเพลง / นักร้อง เพื่อค้นหา',
+                        isDense: true,
+                        prefixIcon: const Icon(Icons.search),
+                        suffixIcon: _youtubeSuggestionsLoading
+                            ? const Padding(
+                                padding: EdgeInsets.all(12),
+                                child: SizedBox(width: 16, height: 16,
+                                  child: CircularProgressIndicator(strokeWidth: 2)),
+                              )
+                            : null,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 12,
+                        ),
+                      ),
+                      textInputAction: TextInputAction.search,
+                      onChanged: _onYouTubeSearchChanged,
+                      onTap: () {
+                        if (_youtubeSuggestions.isNotEmpty) {
+                          setState(() => _showYouTubeSuggestions = true);
+                        }
+                      },
+                      onSubmitted: (value) {
+                        setState(() => _showYouTubeSuggestions = false);
+                        _searchYouTubeInBrowser(value);
+                      },
                     ),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 12,
-                    ),
-                  ),
-                  textInputAction: TextInputAction.search,
-                  onSubmitted: _searchYouTubeInBrowser,
+                    _buildYouTubeSuggestions(browserMode: true),
+                  ],
                 ),
               ),
               const SizedBox(width: 8),
@@ -1418,6 +1585,163 @@ document.head.appendChild(api);
     final next = (_midiKeyShift + semitones).clamp(-12, 12).toInt();
     midi.transpose = next;
     if (mounted) setState(() => _midiKeyShift = next);
+  }
+
+  String _normalizeKaraokeSearch(String value) =>
+      value.toLowerCase().replaceAll(RegExp(r'[\s\-_.()\[\]{}]+'), '');
+
+  bool _karaokeTextMatches(String text, String query) {
+    final candidate = _normalizeKaraokeSearch(text);
+    final needle = _normalizeKaraokeSearch(query);
+    if (needle.isEmpty) return false;
+    if (candidate.contains(needle)) return true;
+    // Match abbreviated input too: all typed characters may be non-adjacent.
+    var position = 0;
+    for (final rune in needle.runes) {
+      final found = candidate.indexOf(String.fromCharCode(rune), position);
+      if (found < 0) return false;
+      position = found + 1;
+    }
+    return true;
+  }
+
+  Future<Map<String, String>> _karaokeSearchEntry(String path) async {
+    var title = path.split(Platform.pathSeparator).last;
+    title = title.replaceFirst(RegExp(r'\.(mid|midi|kar)$', caseSensitive: false), '');
+    var artist = '';
+    try {
+      final lyricFile = await _findNcnCompanion(path, 'Lyrics', 'lyr');
+      if (lyricFile != null) {
+        final lines = _decodeThaiLyrics(await lyricFile.readAsBytes())
+            .replaceAll('\r', '').split('\n');
+        if (lines.isNotEmpty && lines[0].trim().isNotEmpty) title = lines[0].trim();
+        if (lines.length > 1) artist = lines[1].trim();
+      }
+    } catch (_) {
+      // Fall back to the filename when a .LYR sidecar is unavailable.
+    }
+    return <String, String>{'path': path, 'title': title, 'artist': artist};
+  }
+
+  void _onKaraokeSearchChanged(String value) {
+    _karaokeSearchDebounce?.cancel();
+    final query = value.trim();
+    if (query.isEmpty) {
+      setState(() {
+        _karaokeSearchResults = <Map<String, String>>[];
+        _showKaraokeSearchResults = false;
+        _karaokeSearchLoading = false;
+      });
+      return;
+    }
+    setState(() {
+      _showKaraokeSearchResults = true;
+      _karaokeSearchLoading = true;
+    });
+    _karaokeSearchDebounce = Timer(const Duration(milliseconds: 180), () async {
+      final paths = _playlist.where(_isMidiFile).toList(growable: false);
+      final entries = await Future.wait(paths.map(_karaokeSearchEntry));
+      if (!mounted || _karaokeSearchController.text.trim() != query) return;
+      final matches = entries.where((entry) =>
+        _karaokeTextMatches(entry['title'] ?? '', query) ||
+        _karaokeTextMatches(entry['artist'] ?? '', query) ||
+        _karaokeTextMatches(entry['path'] ?? '', query)
+      ).take(12).toList(growable: false);
+      setState(() {
+        _karaokeSearchResults = matches;
+        _karaokeSearchLoading = false;
+        _showKaraokeSearchResults = true;
+      });
+    });
+  }
+
+  Widget _buildKaraokeSongSearch() {
+    if (!_playlist.any(_isMidiFile) || _showBrowser || _isVideo ||
+        (_currentPath != null && !_isMidiFile(_currentPath!))) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: _karaokeSearchController,
+            onChanged: _onKaraokeSearchChanged,
+            style: const TextStyle(color: Colors.white, fontSize: 16),
+            decoration: InputDecoration(
+              hintText: 'ค้นหาเพลง / นักร้อง (พิมพ์บางส่วนได้)',
+              hintStyle: const TextStyle(color: Colors.white54),
+              prefixIcon: const Icon(Icons.search, color: Color(0xFF16B8A6)),
+              suffixIcon: _karaokeSearchController.text.isEmpty ? null : IconButton(
+                tooltip: 'ล้างคำค้นหา',
+                onPressed: () {
+                  _karaokeSearchController.clear();
+                  _onKaraokeSearchChanged('');
+                },
+                icon: const Icon(Icons.close, color: Colors.white70),
+              ),
+              filled: true,
+              fillColor: const Color(0xFF172235),
+              contentPadding: const EdgeInsets.symmetric(vertical: 13, horizontal: 14),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+            ),
+          ),
+          if (_showKaraokeSearchResults)
+            Container(
+              margin: const EdgeInsets.only(top: 5),
+              constraints: const BoxConstraints(maxHeight: 245),
+              decoration: BoxDecoration(
+                color: const Color(0xFF101A2A),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFF16B8A6).withOpacity(.45)),
+                boxShadow: const [BoxShadow(color: Colors.black45, blurRadius: 12, offset: Offset(0, 5))],
+              ),
+              child: _karaokeSearchLoading
+                  ? const Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+                    )
+                  : _karaokeSearchResults.isEmpty
+                      ? const Padding(
+                          padding: EdgeInsets.all(15),
+                          child: Text('ไม่พบเพลงในรายการคาราโอเกะที่เพิ่มไว้', style: TextStyle(color: Colors.white60)),
+                        )
+                      : ListView.separated(
+                          shrinkWrap: true,
+                          padding: EdgeInsets.zero,
+                          itemCount: _karaokeSearchResults.length,
+                          separatorBuilder: (_, __) => const Divider(height: 1, color: Colors.white10),
+                          itemBuilder: (context, index) {
+                            final entry = _karaokeSearchResults[index];
+                            return ListTile(
+                              dense: true,
+                              leading: const Icon(Icons.music_note, color: Color(0xFF16B8A6)),
+                              title: Text(entry['title'] ?? '', maxLines: 1, overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+                              subtitle: Text(
+                                (entry['artist'] ?? '').isEmpty ? 'ไม่ระบุศิลปิน' : entry['artist']!,
+                                maxLines: 1, overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(color: Colors.white54),
+                              ),
+                              trailing: const Icon(Icons.play_circle_fill, color: Color(0xFF16B8A6)),
+                              onTap: () async {
+                                final path = entry['path'];
+                                final selectedIndex = path == null ? -1 : _playlist.indexOf(path);
+                                setState(() {
+                                  _showKaraokeSearchResults = false;
+                                  _karaokeSearchController.clear();
+                                });
+                                if (selectedIndex >= 0) await _playIndex(selectedIndex);
+                              },
+                            );
+                          },
+                        ),
+            ),
+        ],
+      ),
+    );
   }
 
   Widget _buildKaraokeDisplay() {
@@ -2519,6 +2843,9 @@ document.head.appendChild(api);
     }
     _webMessageSubscription?.cancel();
     _browserAddressController.dispose();
+    _karaokeSearchDebounce?.cancel();
+    _karaokeSearchController.dispose();
+    _youtubeSuggestionDebounce?.cancel();
     _youtubeSearchController.dispose();
     _youtubeDirectController.dispose();
     unawaited(_webviewController.dispose());
@@ -2724,6 +3051,7 @@ document.head.appendChild(api);
                 child: Column(
                   children: [
                     if (_showBrowser) _buildYouTubeSearchBar(),
+                    if (!_showBrowser && !_isVideo) _buildKaraokeSongSearch(),
                     Expanded(
                       flex: 5,
                       child: Container(

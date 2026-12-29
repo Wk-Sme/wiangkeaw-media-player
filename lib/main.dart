@@ -134,6 +134,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _browserAddressController.text = 'https://www.youtube.com';
     unawaited(_loadSavedPlaylists());
     unawaited(_loadSavedYouTubeApiKey());
+    unawaited(_restoreSavedSoundFont());
     unawaited(_initializeWebView());
     _completedSubscription = _player.stream.completed.listen((completed) {
       if (completed && !_handlingCompletion) {
@@ -1026,6 +1027,48 @@ document.head.appendChild(api);
     return result;
   }
 
+  Future<File?> _findNcnCompanion(
+    String midiPath,
+    String folderName,
+    String extension,
+  ) async {
+    final normalized = midiPath.replaceAll('\\', Platform.pathSeparator)
+        .replaceAll('/', Platform.pathSeparator);
+    final parts = normalized.split(Platform.pathSeparator)
+      ..removeWhere((part) => part.isEmpty);
+    final fileName = parts.isNotEmpty ? parts.last : '';
+    final stem = fileName.replaceFirst(RegExp(r'\.[^.]+$'), '');
+    final songFolderIndex = parts.lastIndexWhere(
+      (part) => part.toLowerCase() == 'song',
+    );
+
+    // NCN libraries normally store the three matching files in sibling trees:
+    // NCN/Song/0/name.mid, NCN/Lyrics/0/name.lyr, NCN/Cursor/0/name.cur.
+    if (songFolderIndex >= 0 && songFolderIndex + 1 < parts.length) {
+      final root = parts.take(songFolderIndex).toList();
+      final subFolder = parts[songFolderIndex + 1];
+      final candidatePath = <String>[
+        ...root,
+        folderName,
+        subFolder,
+        '$stem.$extension',
+      ].join(Platform.pathSeparator);
+      final candidate = File(candidatePath);
+      if (await candidate.exists()) return candidate;
+    }
+
+    // Also support portable NCN sets where all three files sit beside the MIDI.
+    // Rebuild the path using the actual MIDI directory rather than relying on
+    // the current working directory.
+    final separator = normalized.lastIndexOf(Platform.pathSeparator);
+    final sameFolderPath = separator < 0
+        ? '$stem.$extension'
+        : '${normalized.substring(0, separator + 1)}$stem.$extension';
+    final adjacent = File(sameFolderPath);
+    if (await adjacent.exists()) return adjacent;
+    return null;
+  }
+
   Future<void> _loadKaraokeSidecars(String midiPath, MidiPlayer midiPlayer) async {
     _karaokeLines.clear();
     _karaokePoints.clear();
@@ -1039,10 +1082,10 @@ document.head.appendChild(api);
     _karaokeSongTitle = '';
     _karaokeArtist = '';
 
-    final stem = midiPath.replaceFirst(RegExp(r'\.[^.\\/]+$'), '');
-    final lyricFile = File('$stem.lyr');
-    final cursorFile = File('$stem.cur');
-    if (await lyricFile.exists() && await cursorFile.exists()) {
+    final lyricFile = await _findNcnCompanion(midiPath, 'Lyrics', 'lyr');
+    final cursorFile = await _findNcnCompanion(midiPath, 'Cursor', 'cur');
+
+    if (lyricFile != null && cursorFile != null) {
       try {
         final lyricText = _decodeThaiLyrics(await lyricFile.readAsBytes())
             .replaceAll('\r', '');
@@ -1055,18 +1098,20 @@ document.head.appendChild(api);
         for (var i = 0; i + 1 < cursorBytes.length; i += 2) {
           final low = cursorBytes[i];
           final high = cursorBytes[i + 1];
-          // 0xFF in the high byte marks the end of the NCN cursor stream.
-          if (high == 0xff) break;
+          // NCN stores little-endian WORD values. A high byte of 0xFF is
+          // a reserved/end marker and is ignored (not treated as a tick).
+          if (high == 0xff) continue;
           cursorTicks.add(low | (high << 8));
         }
 
         var cursorIndex = 0;
         var previousCursorTick = 0;
+        // NCN's first four text lines are header/delimiter; lyric data starts
+        // on line 5. Each CP874 byte becomes one Unicode code point. Thai
+        // combining marks share the previous visible character's timestamp.
         for (final rawLine in lines.skip(4)) {
           if (rawLine.isEmpty) continue;
-          final graphemes = _splitKaraokeCharacters('/$rawLine');
-          // NCN stores one cursor value for each code point. Combining marks
-          // belong to the preceding visible Thai character; use the last tick.
+          final graphemes = _splitKaraokeCharacters(rawLine);
           final lineTicks = <int>[];
           final visibleCharacters = <String>[];
           for (final grapheme in graphemes) {
@@ -1096,14 +1141,25 @@ document.head.appendChild(api);
             _karaokePoints.add(_KaraokePoint(lineIndex, c, lineTicks[c]));
           }
         }
-        _karaokeSourceStatus = 'NCN: พบไฟล์ LYR/CUR และโหลดจังหวะเนื้อร้องแล้ว';
+
+        if (_karaokePoints.isEmpty) {
+          _karaokeSourceStatus = 'พบไฟล์ NCN แต่ไม่มีจุดเวลาเนื้อร้องที่อ่านได้';
+        } else {
+          _karaokeSourceStatus =
+              'NCN: โหลดเนื้อร้อง ${_karaokeLines.length} บรรทัด (${_karaokePoints.length} จุด) แล้ว';
+        }
       } catch (e) {
-        _karaokeSourceStatus = 'อ่านไฟล์ LYR/CUR ไม่สำเร็จ: $e';
+        _karaokeSourceStatus = 'อ่านไฟล์ NCN ไม่สำเร็จ: $e';
       }
     } else if (_embeddedMidiLyrics.isNotEmpty) {
       _karaokeSourceStatus = 'พบเนื้อร้องที่ฝังอยู่ใน MIDI/KAR';
     } else {
-      _karaokeSourceStatus = 'ไฟล์นี้ไม่มีข้อมูลเนื้อร้องที่รู้จัก';
+      final missing = <String>[];
+      if (lyricFile == null) missing.add('Lyrics');
+      if (cursorFile == null) missing.add('Cursor');
+      _karaokeSourceStatus = missing.isEmpty
+          ? 'ไม่พบข้อมูลเนื้อร้อง'
+          : 'ไม่พบโฟลเดอร์ ${missing.join(' และ ')} ที่ตรงกับเพลงนี้';
     }
     if (mounted) setState(() {});
   }
@@ -1281,6 +1337,36 @@ document.head.appendChild(api);
     }
   }
 
+  Future<void> _ensureSoLoudInitialized() async {
+    if (!SoLoud.instance.isInitialized) {
+      await SoLoud.instance.init(
+        renderAheadFrames: 1024,
+        devicePeriodFrames: 128,
+      );
+      SoLoud.instance.setMaxActiveVoiceCount(256);
+    }
+  }
+
+  Future<void> _restoreSavedSoundFont() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedPath = prefs.getString('karaoke_soundfont_path')?.trim() ?? '';
+      if (savedPath.isEmpty || !await File(savedPath).exists()) return;
+
+      await _ensureSoLoudInitialized();
+      final loadedFont = await SoundFontFile.fromFile(savedPath);
+      final newPlayer = loadedFont.createPlayer();
+      final oldPlayer = _soundFontPlayer;
+      _soundFontFile = loadedFont;
+      _soundFontPlayer = newPlayer;
+      _soundFontPath = savedPath;
+      if (oldPlayer != null) await oldPlayer.dispose();
+      if (mounted) setState(() {});
+    } catch (e) {
+      debugPrint('Could not restore saved SoundFont: $e');
+    }
+  }
+
   Future<void> _chooseSoundFont() async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
@@ -1295,13 +1381,7 @@ document.head.appendChild(api);
       await _stopMidiPlayback();
       await _player.pause();
 
-      if (!SoLoud.instance.isInitialized) {
-        await SoLoud.instance.init(
-          renderAheadFrames: 1024,
-          devicePeriodFrames: 128,
-        );
-        SoLoud.instance.setMaxActiveVoiceCount(256);
-      }
+      await _ensureSoLoudInitialized();
 
       final loadedFont = await SoundFontFile.fromFile(path);
       final newPlayer = loadedFont.createPlayer();
@@ -1310,6 +1390,8 @@ document.head.appendChild(api);
       _soundFontPlayer = newPlayer;
       _soundFontFile = loadedFont;
       _soundFontPath = path;
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('karaoke_soundfont_path', path);
       if (oldPlayer != null) {
         await oldPlayer.dispose();
       }
@@ -1369,9 +1451,13 @@ document.head.appendChild(api);
     final midiFile = await MidiReader.fromFile(File(path));
     final midiPlayer = MidiPlayer(player: fontPlayer);
     await midiPlayer.load(midiFile, autoPreload: true);
+    // NCN arrangements use multiple GM programs across separate channels.
+    // Preload every program-change preset before starting to avoid fallback
+    // instruments sounding in place of the intended instruments.
+    await midiPlayer.preloadSongPresets();
     midiPlayer.speedMultiplier = _playbackRate;
-    for (final channel in midiPlayer.channels) {
-      channel.volume = _volume / 100.0;
+    for (final channelIndex in midiPlayer.usedChannels) {
+      midiPlayer.setChannelVolume(channelIndex, _volume / 100.0);
     }
 
     _midiPlayer = midiPlayer;

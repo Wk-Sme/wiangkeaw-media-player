@@ -19,6 +19,20 @@ void main() {
   runApp(const WiangKaewMediaApp());
 }
 
+class _KaraokeLine {
+  const _KaraokeLine({required this.characters, required this.ticks});
+  final List<String> characters;
+  final List<int> ticks;
+  String get text => characters.join();
+}
+
+class _KaraokePoint {
+  const _KaraokePoint(this.lineIndex, this.characterIndex, this.tick);
+  final int lineIndex;
+  final int characterIndex;
+  final int tick;
+}
+
 class WiangKaewMediaApp extends StatelessWidget {
   const WiangKaewMediaApp({super.key});
 
@@ -52,6 +66,16 @@ class _PlayerPageState extends State<PlayerPage> {
   String? _soundFontPath;
   bool _midiPlaying = false;
   bool _midiCompletionHandled = false;
+  final List<_KaraokeLine> _karaokeLines = <_KaraokeLine>[];
+  final List<_KaraokePoint> _karaokePoints = <_KaraokePoint>[];
+  List<MidiLyricSpan> _embeddedMidiLyrics = <MidiLyricSpan>[];
+  int _karaokeLineIndex = 0;
+  int _karaokeCharacterIndex = -1;
+  int _embeddedLyricIndex = -1;
+  int _midiKeyShift = 0;
+  String _karaokeSongTitle = '';
+  String _karaokeArtist = '';
+  String _karaokeSourceStatus = 'รอเพลงคาราโอเกะ';
   StreamSubscription<bool>? _completedSubscription;
   late final WebviewController _webviewController;
   final TextEditingController _browserAddressController = TextEditingController();
@@ -943,6 +967,291 @@ document.head.appendChild(api);
   }
 
 
+  // NCN/Nick Karaoke .LYR files are commonly Windows-874 / TIS-620.
+  // Decode the Thai code page directly so no extra package is required.
+  String _decodeThaiLyrics(List<int> bytes) {
+    final codePoints = <int>[];
+    for (final raw in bytes) {
+      final b = raw & 0xff;
+      if (b <= 0x7f) {
+        codePoints.add(b);
+      } else if (b >= 0xa1 && b <= 0xda) {
+        codePoints.add(0x0e01 + (b - 0xa1));
+      } else if (b == 0xdf) {
+        codePoints.add(0x0e2f);
+      } else if (b >= 0xe0 && b <= 0xea) {
+        codePoints.add(0x0e30 + (b - 0xe0));
+      } else if (b == 0xef) {
+        codePoints.add(0x0e3f);
+      } else if (b >= 0xf0 && b <= 0xf9) {
+        codePoints.add(0x0e40 + (b - 0xf0));
+      } else if (b >= 0xfb && b <= 0xfe) {
+        codePoints.add(0x0e4a + (b - 0xfb));
+      } else if (b == 0xa0) {
+        codePoints.add(0x00a0);
+      } else if (b == 0x80) {
+        codePoints.add(0x20ac);
+      } else if (b == 0x85) {
+        codePoints.add(0x2026);
+      } else if (b == 0x91 || b == 0x92) {
+        codePoints.add(b == 0x91 ? 0x2018 : 0x2019);
+      } else if (b == 0x93 || b == 0x94) {
+        codePoints.add(b == 0x93 ? 0x201c : 0x201d);
+      } else if (b == 0x96 || b == 0x97) {
+        codePoints.add(b == 0x96 ? 0x2013 : 0x2014);
+      } else {
+        codePoints.add(0xfffd);
+      }
+    }
+    return String.fromCharCodes(codePoints);
+  }
+
+  bool _isCombiningMark(int rune) {
+    return (rune >= 0x0e31 && rune <= 0x0e3a) ||
+        (rune >= 0x0e47 && rune <= 0x0e4e) ||
+        (rune >= 0x0300 && rune <= 0x036f);
+  }
+
+  List<String> _splitKaraokeCharacters(String line) {
+    final runes = line.runes.toList();
+    final result = <String>[];
+    var i = 0;
+    while (i < runes.length) {
+      final cluster = <int>[runes[i++]];
+      while (i < runes.length && _isCombiningMark(runes[i])) {
+        cluster.add(runes[i++]);
+      }
+      result.add(String.fromCharCodes(cluster));
+    }
+    return result;
+  }
+
+  Future<void> _loadKaraokeSidecars(String midiPath, MidiPlayer midiPlayer) async {
+    _karaokeLines.clear();
+    _karaokePoints.clear();
+    _embeddedMidiLyrics = midiPlayer.timeline?.lyrics
+            .where((item) => item.type == MidiLyricType.lyric)
+            .toList() ??
+        <MidiLyricSpan>[];
+    _karaokeLineIndex = 0;
+    _karaokeCharacterIndex = -1;
+    _embeddedLyricIndex = -1;
+    _karaokeSongTitle = '';
+    _karaokeArtist = '';
+
+    final stem = midiPath.replaceFirst(RegExp(r'\.[^.\\/]+$'), '');
+    final lyricFile = File('$stem.lyr');
+    final cursorFile = File('$stem.cur');
+    if (await lyricFile.exists() && await cursorFile.exists()) {
+      try {
+        final lyricText = _decodeThaiLyrics(await lyricFile.readAsBytes())
+            .replaceAll('\r', '');
+        final lines = lyricText.split('\n');
+        if (lines.isNotEmpty) _karaokeSongTitle = lines[0].trim();
+        if (lines.length > 1) _karaokeArtist = lines[1].trim();
+
+        final cursorBytes = await cursorFile.readAsBytes();
+        final cursorTicks = <int>[];
+        for (var i = 0; i + 1 < cursorBytes.length; i += 2) {
+          final low = cursorBytes[i];
+          final high = cursorBytes[i + 1];
+          // 0xFF in the high byte marks the end of the NCN cursor stream.
+          if (high == 0xff) break;
+          cursorTicks.add(low | (high << 8));
+        }
+
+        var cursorIndex = 0;
+        var previousCursorTick = 0;
+        for (final rawLine in lines.skip(4)) {
+          if (rawLine.isEmpty) continue;
+          final graphemes = _splitKaraokeCharacters('/$rawLine');
+          // NCN stores one cursor value for each code point. Combining marks
+          // belong to the preceding visible Thai character; use the last tick.
+          final lineTicks = <int>[];
+          final visibleCharacters = <String>[];
+          for (final grapheme in graphemes) {
+            final runeCount = grapheme.runes.length;
+            var tick = lineTicks.isEmpty
+                ? (cursorTicks.isNotEmpty ? cursorTicks.first : 0)
+                : lineTicks.last;
+            for (var r = 0; r < runeCount; r++) {
+              if (cursorIndex < cursorTicks.length) {
+                tick = cursorTicks[cursorIndex];
+              }
+              if (tick < previousCursorTick) tick = previousCursorTick;
+              previousCursorTick = tick;
+              cursorIndex++;
+            }
+            if (grapheme == '/') continue;
+            visibleCharacters.add(grapheme);
+            lineTicks.add(tick);
+          }
+          if (visibleCharacters.isEmpty) continue;
+          final lineIndex = _karaokeLines.length;
+          _karaokeLines.add(_KaraokeLine(
+            characters: visibleCharacters,
+            ticks: lineTicks,
+          ));
+          for (var c = 0; c < lineTicks.length; c++) {
+            _karaokePoints.add(_KaraokePoint(lineIndex, c, lineTicks[c]));
+          }
+        }
+        _karaokeSourceStatus = 'NCN: พบไฟล์ LYR/CUR และโหลดจังหวะเนื้อร้องแล้ว';
+      } catch (e) {
+        _karaokeSourceStatus = 'อ่านไฟล์ LYR/CUR ไม่สำเร็จ: $e';
+      }
+    } else if (_embeddedMidiLyrics.isNotEmpty) {
+      _karaokeSourceStatus = 'พบเนื้อร้องที่ฝังอยู่ใน MIDI/KAR';
+    } else {
+      _karaokeSourceStatus = 'ไฟล์นี้ไม่มีข้อมูลเนื้อร้องที่รู้จัก';
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _updateKaraokePosition(Duration position, MidiPlayer midiPlayer) {
+    if (_karaokePoints.isNotEmpty) {
+      final bpm = midiPlayer.currentBpm > 0 ? midiPlayer.currentBpm : 120.0;
+      final ncnTick = (position.inMilliseconds * bpm * 24 / 60000).floor();
+      var found = -1;
+      for (var i = 0; i < _karaokePoints.length; i++) {
+        if (_karaokePoints[i].tick <= ncnTick) {
+          found = i;
+        } else {
+          break;
+        }
+      }
+      if (found < 0) {
+        if (_karaokeLineIndex != 0 || _karaokeCharacterIndex != -1) {
+          _karaokeLineIndex = 0;
+          _karaokeCharacterIndex = -1;
+          if (mounted) setState(() {});
+        }
+        return;
+      }
+      final point = _karaokePoints[found];
+      if (point.lineIndex != _karaokeLineIndex ||
+          point.characterIndex != _karaokeCharacterIndex) {
+        _karaokeLineIndex = point.lineIndex;
+        _karaokeCharacterIndex = point.characterIndex;
+        if (mounted) setState(() {});
+      }
+      return;
+    }
+
+    if (_embeddedMidiLyrics.isNotEmpty) {
+      var found = -1;
+      for (var i = 0; i < _embeddedMidiLyrics.length; i++) {
+        if (_embeddedMidiLyrics[i].timestamp <= position) {
+          found = i;
+        } else {
+          break;
+        }
+      }
+      if (found != _embeddedLyricIndex) {
+        _embeddedLyricIndex = found;
+        if (mounted) setState(() {});
+      }
+    }
+  }
+
+  Future<void> _changeMidiKey(int semitones) async {
+    final midi = _midiPlayer;
+    if (midi == null) return;
+    final next = (_midiKeyShift + semitones).clamp(-12, 12).toInt();
+    midi.transpose = next;
+    if (mounted) setState(() => _midiKeyShift = next);
+  }
+
+  Widget _buildKaraokeDisplay() {
+    final hasNcn = _karaokeLines.isNotEmpty;
+    final title = _karaokeSongTitle.isNotEmpty ? _karaokeSongTitle : _title;
+    final artist = _karaokeArtist;
+    if (hasNcn) {
+      final line = _karaokeLines[_karaokeLineIndex.clamp(0, _karaokeLines.length - 1).toInt()];
+      final nextLineIndex = (_karaokeLineIndex + 1).clamp(0, _karaokeLines.length - 1).toInt();
+      final nextLine = _karaokeLines[nextLineIndex];
+      final active = _karaokeCharacterIndex.clamp(-1, line.characters.length - 1).toInt();
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
+        color: const Color(0xff080d18),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Text(title, style: const TextStyle(color: Colors.white70, fontSize: 17), maxLines: 1, overflow: TextOverflow.ellipsis),
+            if (artist.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(artist, style: const TextStyle(color: Colors.white38, fontSize: 13), maxLines: 1, overflow: TextOverflow.ellipsis),
+            ],
+            const Spacer(),
+            Center(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: RichText(
+                  textAlign: TextAlign.center,
+                  text: TextSpan(children: [
+                    for (var i = 0; i < line.characters.length; i++)
+                      TextSpan(
+                        text: line.characters[i],
+                        style: TextStyle(
+                          color: i < active ? const Color(0xff20d6b2) : (i == active ? const Color(0xffffdf65) : Colors.white),
+                          fontSize: 40,
+                          fontWeight: FontWeight.w800,
+                          shadows: i == active ? const [Shadow(color: Color(0x99ffdf65), blurRadius: 14)] : null,
+                        ),
+                      ),
+                  ]),
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            Text(nextLineIndex == _karaokeLineIndex ? '' : nextLine.text,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white54, fontSize: 25, fontWeight: FontWeight.w600)),
+            const Spacer(),
+            Text(_karaokeSourceStatus, style: const TextStyle(color: Colors.white30, fontSize: 11)),
+          ],
+        ),
+      );
+    }
+
+    if (_embeddedMidiLyrics.isNotEmpty) {
+      final current = _embeddedLyricIndex >= 0 && _embeddedLyricIndex < _embeddedMidiLyrics.length
+          ? _embeddedMidiLyrics[_embeddedLyricIndex].text : 'กำลังรอเนื้อร้อง';
+      final next = _embeddedLyricIndex + 1 < _embeddedMidiLyrics.length
+          ? _embeddedMidiLyrics[_embeddedLyricIndex + 1].text : '';
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(24),
+        color: const Color(0xff080d18),
+        child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+          Text(title, style: const TextStyle(color: Colors.white70, fontSize: 17)),
+          if (artist.isNotEmpty) Text(artist, style: const TextStyle(color: Colors.white38, fontSize: 13)),
+          const Spacer(),
+          Text(current, textAlign: TextAlign.center,
+              style: const TextStyle(color: Color(0xffffdf65), fontSize: 38, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 20),
+          Text(next, textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white54, fontSize: 24, fontWeight: FontWeight.w600)),
+          const Spacer(),
+          Text(_karaokeSourceStatus, style: const TextStyle(color: Colors.white30, fontSize: 11)),
+        ]),
+      );
+    }
+
+    return Container(
+      width: double.infinity,
+      color: const Color(0xff080d18),
+      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+        const Icon(Icons.lyrics_outlined, size: 64, color: Color(0xff16b8a6)),
+        const SizedBox(height: 14),
+        Text(title, style: const TextStyle(fontSize: 20, color: Colors.white70)),
+        const SizedBox(height: 8),
+        Text(_karaokeSourceStatus, style: const TextStyle(color: Colors.white54)),
+      ]),
+    );
+  }
+
   bool _isMidiFile(String path) {
     final ext = path.split('.').last.toLowerCase();
     return const {'mid', 'midi', 'kar'}.contains(ext);
@@ -955,6 +1264,13 @@ document.head.appendChild(api);
     _midiPlayer = null;
     _midiPlaying = false;
     _midiCompletionHandled = false;
+    _karaokeLines.clear();
+    _karaokePoints.clear();
+    _embeddedMidiLyrics = <MidiLyricSpan>[];
+    _karaokeLineIndex = 0;
+    _karaokeCharacterIndex = -1;
+    _embeddedLyricIndex = -1;
+    _karaokeSourceStatus = 'รอเพลงคาราโอเกะ';
     if (midi != null) {
       try {
         await midi.stop();
@@ -1060,8 +1376,11 @@ document.head.appendChild(api);
 
     _midiPlayer = midiPlayer;
     _midiCompletionHandled = false;
+    _midiKeyShift = 0;
+    await _loadKaraokeSidecars(path, midiPlayer);
     _midiPositionSubscription = midiPlayer.positionStream.listen((position) {
       if (!mounted) return;
+      _updateKaraokePosition(position, midiPlayer);
       if (!_midiCompletionHandled &&
           midiPlayer.duration > Duration.zero &&
           position >= midiPlayer.duration) {
@@ -1643,27 +1962,29 @@ document.head.appendChild(api);
                                 controller: _videoController,
                                 fit: BoxFit.contain,
                               )
-                            : Center(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      _currentPath == null
-                                          ? Icons.library_music
-                                          : Icons.graphic_eq,
-                                      size: 78,
-                                      color: const Color(0xFF16B8A6),
+                            : _midiPlayer != null
+                                ? _buildKaraokeDisplay()
+                                : Center(
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          _currentPath == null
+                                              ? Icons.library_music
+                                              : Icons.graphic_eq,
+                                          size: 78,
+                                          color: const Color(0xFF16B8A6),
+                                        ),
+                                        const SizedBox(height: 14),
+                                        Text(
+                                          _currentPath == null
+                                              ? 'เลือกไฟล์ MP3 หรือ MP4 เพื่อเริ่มเล่น'
+                                              : 'กำลังเล่นเสียง',
+                                          style: const TextStyle(fontSize: 18),
+                                        ),
+                                      ],
                                     ),
-                                    const SizedBox(height: 14),
-                                    Text(
-                                      _currentPath == null
-                                          ? 'เลือกไฟล์ MP3 หรือ MP4 เพื่อเริ่มเล่น'
-                                          : 'กำลังเล่นเสียง',
-                                      style: const TextStyle(fontSize: 18),
-                                    ),
-                                  ],
-                                ),
-                              ),
+                                  ),
                       ),
                     ),
                     const SizedBox(height: 12),
@@ -1888,11 +2209,25 @@ document.head.appendChild(api);
                             icon: const Icon(Icons.shuffle),
                           ),
                         ),
+                        if (_midiPlayer != null) ...[
+                          IconButton(
+                            tooltip: 'ลดคีย์ 1 ครึ่งเสียง',
+                            onPressed: _midiKeyShift <= -12 ? null : () => _changeMidiKey(-1),
+                            icon: const Icon(Icons.remove_circle_outline),
+                          ),
+                          Text('KEY ${_midiKeyShift > 0 ? '+' : ''}$_midiKeyShift',
+                              style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xff16b8a6))),
+                          IconButton(
+                            tooltip: 'เพิ่มคีย์ 1 ครึ่งเสียง',
+                            onPressed: _midiKeyShift >= 12 ? null : () => _changeMidiKey(1),
+                            icon: const Icon(Icons.add_circle_outline),
+                          ),
+                        ],
                         PopupMenuButton<double>(
-                          tooltip: 'ความเร็วการเล่น',
+                          tooltip: _midiPlayer != null ? 'ปรับ Tempo MIDI' : 'ความเร็วการเล่น',
                           initialValue: _playbackRate,
                           onSelected: _setPlaybackRate,
-                          itemBuilder: (context) => [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+                          itemBuilder: (context) => [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.5, 1.75, 2.0]
                               .map((rate) => PopupMenuItem<double>(
                                     value: rate,
                                     child: Text(rate == 1.0

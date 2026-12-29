@@ -1595,8 +1595,8 @@ document.head.appendChild(api);
   }
 
   Future<void> _playMidiFile(String path) async {
-    // initState restores the last selected SoundFont asynchronously. Wait for
-    // that attempt before asking the user to select it again.
+    // Keep the saved SoundFont restore and NCN karaoke features, but preserve
+    // the original Phase 1 MIDI playback sequence that produced correct sound.
     await _soundFontRestoreTask;
     var fontPlayer = _soundFontPlayer;
     if (fontPlayer == null) {
@@ -1612,13 +1612,10 @@ document.head.appendChild(api);
     final midiFile = await MidiReader.fromFile(File(path));
     final midiPlayer = MidiPlayer(player: fontPlayer);
     await midiPlayer.load(midiFile, autoPreload: true);
-    // NCN arrangements use multiple GM programs across separate channels.
-    // Preload every program-change preset before starting to avoid fallback
-    // instruments sounding in place of the intended instruments.
-    await midiPlayer.preloadSongPresets();
     midiPlayer.speedMultiplier = _playbackRate;
-    for (final channelIndex in midiPlayer.usedChannels) {
-      midiPlayer.setChannelVolume(channelIndex, _volume / 100.0);
+    // Match Phase 1: apply volume through the actual MIDI channel objects.
+    for (final channel in midiPlayer.channels) {
+      channel.volume = _volume / 100.0;
     }
 
     _midiPlayer = midiPlayer;

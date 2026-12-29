@@ -118,6 +118,9 @@ class _PlayerPageState extends State<PlayerPage> {
   double _volume = 80.0;
   String _selectedPreset = 'Flat';
   final List<double> _eqGains = List<double>.filled(10, 0.0);
+  // Per-MIDI-channel mixer levels (0..100); channel 10 is the GM percussion channel.
+  final List<double> _midiMixerLevels = List<double>.filled(16, 100.0);
+  final List<bool> _midiMixerMuted = List<bool>.filled(16, false);
   static const Map<String, List<double>> _eqPresets = {
     'Natural Hi-Fi': [-0.5, 0.5, 0.5, 0.0, 0.3, 0.5, 0.3, 0.0, -0.5, -1.0],
     'Studio Vocal': [-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 1.0, 0.3, -0.5, -1.0],
@@ -869,8 +872,10 @@ document.head.appendChild(api);
     // Control MIDI channel levels independently from media_kit.
     final midi = _midiPlayer;
     if (midi != null) {
-      for (final channel in midi.channels) {
-        channel.volume = nextVolume / 100.0;
+      final channels = midi.channels.toList();
+      for (var i = 0; i < channels.length && i < 16; i++) {
+        channels[i].volume = nextVolume / 100.0 *
+            (_midiMixerMuted[i] ? 0.0 : _midiMixerLevels[i] / 100.0);
       }
     }
 
@@ -1614,8 +1619,10 @@ document.head.appendChild(api);
     await midiPlayer.load(midiFile, autoPreload: true);
     midiPlayer.speedMultiplier = _playbackRate;
     // Match Phase 1: apply volume through the actual MIDI channel objects.
-    for (final channel in midiPlayer.channels) {
-      channel.volume = _volume / 100.0;
+    final midiChannels = midiPlayer.channels.toList();
+    for (var i = 0; i < midiChannels.length && i < 16; i++) {
+      midiChannels[i].volume = _volume / 100.0 *
+          (_midiMixerMuted[i] ? 0.0 : _midiMixerLevels[i] / 100.0);
     }
 
     _midiPlayer = midiPlayer;
@@ -1925,6 +1932,141 @@ document.head.appendChild(api);
       _message('ตั้งค่า Audio Filter ไม่สำเร็จ: $e');
       return false;
     }
+  }
+
+  void _applyMidiMixerChannel(int index) {
+    final midi = _midiPlayer;
+    if (midi == null || index < 0 || index >= 16) return;
+    final channels = midi.channels.toList();
+    if (index >= channels.length) return;
+    channels[index].volume = _volume / 100.0 *
+        (_midiMixerMuted[index] ? 0.0 : _midiMixerLevels[index] / 100.0);
+  }
+
+  void _setMidiMixerLevel(int index, double value, StateSetter refreshDialog) {
+    if (index < 0 || index >= 16) return;
+    setState(() => _midiMixerLevels[index] = value.clamp(0.0, 100.0).toDouble());
+    refreshDialog(() {});
+    _applyMidiMixerChannel(index);
+  }
+
+  void _toggleMidiMixerMute(int index, StateSetter refreshDialog) {
+    if (index < 0 || index >= 16) return;
+    setState(() => _midiMixerMuted[index] = !_midiMixerMuted[index]);
+    refreshDialog(() {});
+    _applyMidiMixerChannel(index);
+  }
+
+  void _resetMidiMixer(StateSetter refreshDialog) {
+    setState(() {
+      for (var i = 0; i < 16; i++) {
+        _midiMixerLevels[i] = 100.0;
+        _midiMixerMuted[i] = false;
+      }
+    });
+    refreshDialog(() {});
+    for (var i = 0; i < 16; i++) {
+      _applyMidiMixerChannel(i);
+    }
+  }
+
+  Future<void> _showMidiMixer() async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+        backgroundColor: const Color(0xFF18212C),
+        title: Row(
+          children: [
+            const Expanded(child: Text('MIDI MIXER · 16 CHANNELS')),
+            TextButton(
+              onPressed: () => _resetMidiMixer(setDialogState),
+              child: const Text('รีเซ็ต'),
+            ),
+          ],
+        ),
+        content: SizedBox(
+          width: 520,
+          height: 560,
+          child: _midiPlayer == null
+              ? const Center(child: Text('กรุณาเปิดเพลง MIDI/KAR ก่อน'))
+              : ListView.separated(
+                  itemCount: 16,
+                  separatorBuilder: (_, __) =>
+                      const Divider(height: 1, color: Colors.white12),
+                  itemBuilder: (context, index) {
+                    final isDrum = index == 9;
+                    final available = index < _midiPlayer!.channels.length;
+                    final muted = _midiMixerMuted[index];
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 5),
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: 105,
+                            child: Text(
+                              isDrum
+                                  ? 'CH 10 · DRUMS'
+                                  : 'CH ${(index + 1).toString().padLeft(2, '0')}',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: isDrum
+                                    ? FontWeight.bold
+                                    : FontWeight.normal,
+                                color: isDrum
+                                    ? const Color(0xFFFFC857)
+                                    : Colors.white70,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: muted ? 'เปิดเสียงช่องนี้' : 'ปิดเสียงช่องนี้',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: available
+                                ? () => _toggleMidiMixerMute(index, setDialogState)
+                                : null,
+                            icon: Icon(
+                              muted ? Icons.volume_off : Icons.volume_up,
+                              size: 19,
+                              color: muted
+                                  ? Colors.redAccent
+                                  : const Color(0xFF16B8A6),
+                            ),
+                          ),
+                          Expanded(
+                            child: Slider(
+                              min: 0,
+                              max: 100,
+                              divisions: 100,
+                              value: _midiMixerLevels[index],
+                              onChanged: available
+                                  ? (value) => _setMidiMixerLevel(index, value, setDialogState)
+                                  : null,
+                            ),
+                          ),
+                          SizedBox(
+                            width: 38,
+                            child: Text(
+                              muted ? 'MUTE' : '${_midiMixerLevels[index].round()}%',
+                              textAlign: TextAlign.end,
+                              style: const TextStyle(fontSize: 10),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('ปิด'),
+          ),
+        ],
+      ),
+      ),
+    );
   }
 
   Future<void> _showEqualizer() async {
@@ -2358,6 +2500,11 @@ document.head.appendChild(api);
                           tooltip: 'Equalizer 10 Band',
                           onPressed: _showEqualizer,
                           icon: const Icon(Icons.equalizer, color: Color(0xFF16B8A6)),
+                        ),
+                        IconButton(
+                          tooltip: 'MIDI Mixer แยกเสียงเครื่องดนตรี',
+                          onPressed: _midiPlayer == null ? null : _showMidiMixer,
+                          icon: const Icon(Icons.tune, color: Color(0xFFFFC857)),
                         ),
                         if (_busy)
                           const SizedBox(

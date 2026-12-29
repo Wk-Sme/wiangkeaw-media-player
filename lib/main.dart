@@ -10,6 +10,8 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter_soloud/flutter_soloud.dart';
+import 'package:soundfont_kit/soundfont_kit.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -43,6 +45,13 @@ class PlayerPage extends StatefulWidget {
 class _PlayerPageState extends State<PlayerPage> {
   late final Player _player;
   late final VideoController _videoController;
+  SoundFontFile? _soundFontFile;
+  SoundFontPlayer? _soundFontPlayer;
+  MidiPlayer? _midiPlayer;
+  StreamSubscription<Duration>? _midiPositionSubscription;
+  String? _soundFontPath;
+  bool _midiPlaying = false;
+  bool _midiCompletionHandled = false;
   StreamSubscription<bool>? _completedSubscription;
   late final WebviewController _webviewController;
   final TextEditingController _browserAddressController = TextEditingController();
@@ -804,6 +813,14 @@ document.head.appendChild(api);
       setState(() => _volume = nextVolume);
     }
 
+    // Control MIDI channel levels independently from media_kit.
+    final midi = _midiPlayer;
+    if (midi != null) {
+      for (final channel in midi.channels) {
+        channel.volume = nextVolume / 100.0;
+      }
+    }
+
     // Control MP3/MP4 playback through media_kit.
     try {
       await _player.setVolume(nextVolume);
@@ -882,6 +899,7 @@ document.head.appendChild(api);
 
   Future<void> _switchPlaylist(String name) async {
     if (name == _activePlaylistName || !_savedPlaylists.containsKey(name)) return;
+    await _stopMidiPlayback();
     await _player.stop();
     final files = List<String>.from(_savedPlaylists[name] ?? const <String>[]);
     if (!mounted) return;
@@ -908,6 +926,7 @@ document.head.appendChild(api);
     final name = 'Playlist $number';
     _savedPlaylists[_activePlaylistName] = List<String>.from(_playlist);
     _savedPlaylists[name] = <String>[];
+    await _stopMidiPlayback();
     await _player.stop();
     if (!mounted) return;
     setState(() {
@@ -923,6 +942,147 @@ document.head.appendChild(api);
     _message('สร้าง $name แล้ว');
   }
 
+
+  bool _isMidiFile(String path) {
+    final ext = path.split('.').last.toLowerCase();
+    return const {'mid', 'midi', 'kar'}.contains(ext);
+  }
+
+  Future<void> _stopMidiPlayback() async {
+    await _midiPositionSubscription?.cancel();
+    _midiPositionSubscription = null;
+    final midi = _midiPlayer;
+    _midiPlayer = null;
+    _midiPlaying = false;
+    _midiCompletionHandled = false;
+    if (midi != null) {
+      try {
+        await midi.stop();
+      } catch (_) {}
+      try {
+        await midi.dispose();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _chooseSoundFont() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowMultiple: false,
+      allowedExtensions: const ['sf2', 'sf3', 'sfz', 'zip'],
+    );
+    if (result == null || result.files.single.path == null) return;
+
+    final path = result.files.single.path!;
+    if (mounted) setState(() => _busy = true);
+    try {
+      await _stopMidiPlayback();
+      await _player.pause();
+
+      if (!SoLoud.instance.isInitialized) {
+        await SoLoud.instance.init(
+          renderAheadFrames: 1024,
+          devicePeriodFrames: 128,
+        );
+        SoLoud.instance.setMaxActiveVoiceCount(256);
+      }
+
+      final loadedFont = await SoundFontFile.fromFile(path);
+      final newPlayer = loadedFont.createPlayer();
+
+      final oldPlayer = _soundFontPlayer;
+      _soundFontPlayer = newPlayer;
+      _soundFontFile = loadedFont;
+      _soundFontPath = path;
+      if (oldPlayer != null) {
+        await oldPlayer.dispose();
+      }
+
+      if (mounted) {
+        setState(() {});
+        _message('โหลด SoundFont สำเร็จ: ${path.split(Platform.pathSeparator).last}');
+      }
+    } catch (e) {
+      _message('โหลด SoundFont ไม่สำเร็จ: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _togglePlayback() async {
+    final midi = _midiPlayer;
+    if (midi != null) {
+      try {
+        if (_midiPlaying) {
+          await midi.pause();
+          if (mounted) setState(() => _midiPlaying = false);
+        } else {
+          await midi.play();
+          if (mounted) setState(() => _midiPlaying = true);
+        }
+      } catch (e) {
+        _message('ควบคุม MIDI ไม่สำเร็จ: $e');
+      }
+      return;
+    }
+    await _player.playOrPause();
+  }
+
+  Future<void> _stopCurrentPlayback() async {
+    final midi = _midiPlayer;
+    if (midi != null) {
+      await midi.stop();
+      if (mounted) setState(() => _midiPlaying = false);
+      return;
+    }
+    await _player.stop();
+  }
+
+  Future<void> _playMidiFile(String path) async {
+    var fontPlayer = _soundFontPlayer;
+    if (fontPlayer == null) {
+      _message('เลือก SoundFont สำหรับเล่น MIDI ก่อนครับ');
+      await _chooseSoundFont();
+      fontPlayer = _soundFontPlayer;
+      if (fontPlayer == null) return;
+    }
+
+    await _player.stop();
+    await _stopMidiPlayback();
+
+    final midiFile = await MidiReader.fromFile(File(path));
+    final midiPlayer = MidiPlayer(player: fontPlayer);
+    await midiPlayer.load(midiFile, autoPreload: true);
+    midiPlayer.speedMultiplier = _playbackRate;
+    for (final channel in midiPlayer.channels) {
+      channel.volume = _volume / 100.0;
+    }
+
+    _midiPlayer = midiPlayer;
+    _midiCompletionHandled = false;
+    _midiPositionSubscription = midiPlayer.positionStream.listen((position) {
+      if (!mounted) return;
+      if (!_midiCompletionHandled &&
+          midiPlayer.duration > Duration.zero &&
+          position >= midiPlayer.duration) {
+        _midiCompletionHandled = true;
+        _midiPlaying = false;
+        if (mounted) setState(() {});
+        Future<void>.microtask(() => _playNext(automatic: true));
+      }
+    });
+
+    await midiPlayer.play();
+    if (!mounted) return;
+    setState(() {
+      _midiPlaying = true;
+      _currentPath = path;
+      _title = path.split(Platform.pathSeparator).last;
+      _isVideo = false;
+      _fullscreen = false;
+    });
+  }
+
   Future<void> _chooseFiles() async {
     final result = await FilePicker.platform.pickFiles(
       allowMultiple: true,
@@ -930,6 +1090,7 @@ document.head.appendChild(api);
       allowedExtensions: [
         'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg',
         'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi',
+        'mid', 'midi', 'kar',
       ],
     );
     if (result == null) return;
@@ -965,18 +1126,23 @@ document.head.appendChild(api);
   Future<void> _openFile(String path) async {
     setState(() => _busy = true);
     try {
+      if (_isMidiFile(path)) {
+        await _playMidiFile(path);
+        return;
+      }
+
+      // Keep the MIDI synthesizer separate from media_kit. Switching back to
+      // MP3/MP4 closes the MIDI sequencer before the original playback path.
+      await _stopMidiPlayback();
       final ext = path.split('.').last.toLowerCase();
       final video = {'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi'}.contains(ext);
-      // Stop the previous item before changing the filter chain.
       await _player.stop();
       final platform = _player.platform;
       if (platform is NativePlayer) {
-        // Apply only the Equalizer filter chain. Vocal Reduction has been
-        // removed; normal playback never adds a vocal-separation filter.
+        // Apply only the existing Equalizer filter chain.
         try {
           await platform.setProperty('af', _buildAudioFilterString());
         } catch (filterError) {
-          // Filter setup must never block normal playback.
           _message('ตั้งค่า EQ ไม่สำเร็จ จะเปิดไฟล์โดยไม่ใช้ EQ');
           try {
             await platform.setProperty('af', '');
@@ -1006,8 +1172,16 @@ document.head.appendChild(api);
     if (_playlist.isEmpty) return;
 
     if (automatic && _repeatMode == 1) {
-      await _player.seek(Duration.zero);
-      await _player.play();
+      final midi = _midiPlayer;
+      if (midi != null) {
+        await midi.seek(Duration.zero);
+        await midi.play();
+        if (mounted) setState(() => _midiPlaying = true);
+      } else {
+        await _player.seek(Duration.zero);
+        await _player.play();
+      }
+      _midiCompletionHandled = false;
       return;
     }
 
@@ -1037,14 +1211,26 @@ document.head.appendChild(api);
     } else if (_currentIndex > 0) {
       await _playIndex(_currentIndex - 1);
     } else {
-      await _player.seek(Duration.zero);
-      await _player.play();
+      final midi = _midiPlayer;
+      if (midi != null) {
+        await midi.seek(Duration.zero);
+        await midi.play();
+        if (mounted) setState(() => _midiPlaying = true);
+      } else {
+        await _player.seek(Duration.zero);
+        await _player.play();
+      }
     }
   }
 
   Future<void> _setPlaybackRate(double rate) async {
     try {
-      await _player.setRate(rate);
+      final midi = _midiPlayer;
+      if (midi != null) {
+        midi.speedMultiplier = rate;
+      } else {
+        await _player.setRate(rate);
+      }
       if (mounted) setState(() => _playbackRate = rate);
     } catch (e) {
       _message('ปรับความเร็วการเล่นไม่สำเร็จ: $e');
@@ -1069,7 +1255,7 @@ document.head.appendChild(api);
         final nextIndex = index.clamp(0, _playlist.length - 1).toInt();
         await _playIndex(nextIndex);
       } else {
-        await _player.stop();
+        await _stopCurrentPlayback();
         if (mounted) {
           setState(() {
             _currentPath = null;
@@ -1093,7 +1279,7 @@ document.head.appendChild(api);
       _savedPlaylists[_activePlaylistName] = <String>[];
     });
     await _savePlaylists();
-    await _player.stop();
+    await _stopCurrentPlayback();
   }
 
 
@@ -1292,6 +1478,17 @@ document.head.appendChild(api);
   @override
   void dispose() {
     _completedSubscription?.cancel();
+    _midiPositionSubscription?.cancel();
+    final midi = _midiPlayer;
+    _midiPlayer = null;
+    final soundFontPlayer = _soundFontPlayer;
+    _soundFontPlayer = null;
+    if (midi != null || soundFontPlayer != null) {
+      unawaited(() async {
+        if (midi != null) await midi.dispose();
+        if (soundFontPlayer != null) await soundFontPlayer.dispose();
+      }());
+    }
     _webMessageSubscription?.cancel();
     _browserAddressController.dispose();
     _youtubeSearchController.dispose();
@@ -1317,9 +1514,19 @@ document.head.appendChild(api);
                     label: const Text('เพิ่มหลายไฟล์'),
                   ),
                   TextButton.icon(
+                    onPressed: _busy ? null : _chooseSoundFont,
+                    icon: const Icon(Icons.piano),
+                    label: Text(_soundFontPath == null ? 'SoundFont' : 'SF Loaded'),
+                  ),
+                  TextButton.icon(
                     onPressed: () async {
                       if (!_showBrowser) {
-                        await _player.pause();
+                        if (_midiPlayer != null && _midiPlaying) {
+                          await _midiPlayer!.pause();
+                          _midiPlaying = false;
+                        } else {
+                          await _player.pause();
+                        }
                         setState(() {
                           _showBrowser = true;
                           _youtubeMode = 0;
@@ -1491,44 +1698,79 @@ document.head.appendChild(api);
                           ),
                       ],
                     ),
-                    StreamBuilder<Duration>(
-                      stream: _player.stream.position,
-                      builder: (context, ps) {
-                        final pos = ps.data ?? Duration.zero;
-                        return StreamBuilder<Duration>(
-                          stream: _player.stream.duration,
-                          builder: (context, ds) {
-                            final dur = ds.data ?? Duration.zero;
-                            final max = dur.inMilliseconds > 0
-                                ? dur.inMilliseconds.toDouble()
-                                : 1.0;
-                            final value = pos.inMilliseconds
-                                .toDouble()
-                                .clamp(0.0, max);
-                            return Column(
-                              children: [
-                                Slider(
-                                  value: value,
-                                  max: max,
-                                  onChanged: dur == Duration.zero
-                                      ? null
-                                      : (v) => _player.seek(
-                                            Duration(milliseconds: v.round()),
-                                          ),
-                                ),
-                                Row(
-                                  mainAxisAlignment:
-                                      MainAxisAlignment.spaceBetween,
-                                  children: [_format(pos), _format(dur)]
-                                      .map((s) => Text(s))
-                                      .toList(),
-                                ),
-                              ],
-                            );
-                          },
-                        );
-                      },
-                    ),
+                    if (_midiPlayer != null)
+                      StreamBuilder<Duration>(
+                        stream: _midiPlayer!.positionStream,
+                        initialData: _midiPlayer!.position,
+                        builder: (context, ps) {
+                          final pos = ps.data ?? Duration.zero;
+                          final dur = _midiPlayer?.duration ?? Duration.zero;
+                          final max = dur.inMilliseconds > 0
+                              ? dur.inMilliseconds.toDouble()
+                              : 1.0;
+                          final value = pos.inMilliseconds
+                              .toDouble()
+                              .clamp(0.0, max);
+                          return Column(
+                            children: [
+                              Slider(
+                                value: value,
+                                max: max,
+                                onChanged: dur == Duration.zero
+                                    ? null
+                                    : (v) => _midiPlayer?.seek(
+                                          Duration(milliseconds: v.round()),
+                                        ),
+                              ),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [_format(pos), _format(dur)]
+                                    .map((s) => Text(s))
+                                    .toList(),
+                              ),
+                            ],
+                          );
+                        },
+                      )
+                    else
+                      StreamBuilder<Duration>(
+                        stream: _player.stream.position,
+                        builder: (context, ps) {
+                          final pos = ps.data ?? Duration.zero;
+                          return StreamBuilder<Duration>(
+                            stream: _player.stream.duration,
+                            builder: (context, ds) {
+                              final dur = ds.data ?? Duration.zero;
+                              final max = dur.inMilliseconds > 0
+                                  ? dur.inMilliseconds.toDouble()
+                                  : 1.0;
+                              final value = pos.inMilliseconds
+                                  .toDouble()
+                                  .clamp(0.0, max);
+                              return Column(
+                                children: [
+                                  Slider(
+                                    value: value,
+                                    max: max,
+                                    onChanged: dur == Duration.zero
+                                        ? null
+                                        : (v) => _player.seek(
+                                              Duration(milliseconds: v.round()),
+                                            ),
+                                  ),
+                                  Row(
+                                    mainAxisAlignment:
+                                        MainAxisAlignment.spaceBetween,
+                                    children: [_format(pos), _format(dur)]
+                                        .map((s) => Text(s))
+                                        .toList(),
+                                  ),
+                                ],
+                              );
+                            },
+                          );
+                        },
+                      ),
                     const SizedBox(height: 4),
                     Row(
                       children: [
@@ -1577,13 +1819,15 @@ document.head.appendChild(api);
                           iconSize: 34,
                           onPressed: _currentPath == null || _showBrowser
                               ? null
-                              : _player.playOrPause,
-                          icon: StreamBuilder<bool>(
-                            stream: _player.stream.playing,
-                            builder: (context, s) => Icon(
-                              s.data == true ? Icons.pause : Icons.play_arrow,
-                            ),
-                          ),
+                              : _togglePlayback,
+                          icon: _midiPlayer != null
+                              ? Icon(_midiPlaying ? Icons.pause : Icons.play_arrow)
+                              : StreamBuilder<bool>(
+                                  stream: _player.stream.playing,
+                                  builder: (context, s) => Icon(
+                                    s.data == true ? Icons.pause : Icons.play_arrow,
+                                  ),
+                                ),
                         ),
                         IconButton(
                           tooltip: 'ถัดไป',
@@ -1595,7 +1839,7 @@ document.head.appendChild(api);
                         ),
                         IconButton(
                           tooltip: 'หยุด',
-                          onPressed: _currentPath == null || _showBrowser ? null : _player.stop,
+                          onPressed: _currentPath == null || _showBrowser ? null : _stopCurrentPlayback,
                           icon: const Icon(Icons.stop),
                         ),
                         IconButton(
@@ -1744,7 +1988,7 @@ document.head.appendChild(api);
                               child: _playlist.isEmpty
                                   ? const Center(
                                       child: Text(
-                                        'ยังไม่มีไฟล์ใน Playlist — กด + เพื่อเพิ่ม MP3 / MP4 หลายไฟล์',
+                                        'ยังไม่มีไฟล์ใน Playlist — กด + เพื่อเพิ่ม MP3 / MP4 / MIDI / KAR',
                                         textAlign: TextAlign.center,
                                         style: TextStyle(color: Colors.white54),
                                       ),

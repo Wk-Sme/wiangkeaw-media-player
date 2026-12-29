@@ -1620,16 +1620,39 @@ document.head.appendChild(api);
 
     final midiFile = await MidiReader.fromFile(File(path));
     final midiPlayer = MidiPlayer(player: fontPlayer);
-    await midiPlayer.load(midiFile, autoPreload: true);
+
+    // Load the MIDI timeline first, then explicitly preload every preset
+    // referenced by Program Change events. This avoids relying only on the
+    // channel's first/default preset when a song changes instruments later.
+    await midiPlayer.load(midiFile, autoPreload: false);
+    await midiPlayer.preloadSongPresets();
+
     midiPlayer.speedMultiplier = _playbackRate;
-    // Initialize each live MIDI channel bus using soundfont_kit's
-    // supported per-channel volume and mute methods.
+
+    // General MIDI uses zero-based channel 9 (MIDI Channel 10) for drums.
+    // soundfont_kit initializes that channel with the percussion bank (128);
+    // keep it intact and do not force a melodic bank/program onto it.
+    // Apply mixer levels only after preset preparation so channel setup does
+    // not interfere with instrument selection or preset preloading.
     for (var i = 0; i < 16; i++) {
       midiPlayer.setChannelVolume(
         i,
-        _volume / 100.0 * (_midiMixerLevels[i] / 100.0),
+        (_volume / 100.0 * (_midiMixerLevels[i] / 100.0))
+            .clamp(0.0, 1.0)
+            .toDouble(),
       );
       midiPlayer.setChannelMute(i, _midiMixerMuted[i]);
+    }
+
+    // Diagnostic summary: makes missing/incorrect GM presets visible in the
+    // Windows debug console without changing the sound or MIDI event stream.
+    for (final channelIndex in midiPlayer.usedChannels) {
+      final channel = midiPlayer.channels[channelIndex];
+      debugPrint(
+        '[MIDI] CH ${channelIndex + 1} '
+        'bank=${channel.bank} program=${channel.program} '
+        'instrument=${midiPlayer.getSuggestedInstrumentName(channelIndex)}',
+      );
     }
 
     _midiPlayer = midiPlayer;
